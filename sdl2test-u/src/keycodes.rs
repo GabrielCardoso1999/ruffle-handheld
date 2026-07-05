@@ -3,12 +3,6 @@ use sdl2::controller::{Button, Axis};
 use ruffle_core::events::{KeyDescriptor, KeyLocation, LogicalKey, NamedKey, PhysicalKey};
 
 const DEAD_ZONE:f32   =   0.15;   // 摇杆径向死区（0.0 ～ 1.0）
-const SENSITIVITY:f32  =  3.0;    // 每帧最大移动像素（越高越快）
-const TRIGGER_PRESS_THRESHOLD:i16 = 0x7000;  // 按下阈值
-const TRIGGER_RELEASE_THRESHOLD:i16 = 0x5000;  // 释放阈值（必须 <= PRESS）
-
-const SOURCE_WIDTH:i16 = 640;
-const SOURCE_HEIGHT:i16 = 480;
 
 pub fn sdl2_keycode_to_ruffle_key_descriptor(key: Keycode) -> Option<KeyDescriptor> {
     // TODO: Maybe do something with `android.scan_code()`?
@@ -208,41 +202,6 @@ pub fn sdl2_keycode_to_ruffle_key_descriptor(key: Keycode) -> Option<KeyDescript
         key_location,
     })
 }
-
-#[derive(Default)]
-pub struct GameControllerState {
-    // pub a: bool,
-    // pub b: bool,
-    // pub x: bool,
-    // pub y: bool,
-    // start: bool,
-    // back: bool,
-    // left_bumper: bool,
-    // right_bumper: bool,
-
-
-    dpad_up: bool,
-    dpad_down: bool,
-    dpad_left: bool,
-    dpad_right: bool,
-
-    //扳机状态
-    left_trigger_active: bool,
-    right_trigger_active: bool,
-    
-    
-    // 摇杆位置 (-32768 到 32767)
-    // left_stick_x: i16,
-    // left_stick_y: i16,
-    // right_stick_x: i16,
-    // right_stick_y: i16,
-    // // 扳机 (0 到 32767)
-    // left_trigger: u16,
-    // right_trigger: u16,
-    // joymouse_x: i16,
-    // joymouse_y: i16,
-}
-
 
 pub fn sdl2_gamebtn_2_desc(button: Button, dpad2wasd:bool)-> Keycode {
     if dpad2wasd {
@@ -481,19 +440,27 @@ pub struct VirtualMouse {
     dpad_left: bool,
     dpad_right: bool,
 
-    //扳机状态
-    left_trigger_active: bool,
-    right_trigger_active: bool,
-
     pub x: f32,
     pub y: f32,
     // 当前的移动速度 (像素/帧)
     vx: f32,
     vy: f32,
+    stick_vx: f32,
+    stick_vy: f32,
     // 配置参数
-    pub max_speed: f32,      // 最大速度
-    pub acceleration: f32,   // 加速度
-    pub friction: f32,       // 摩擦力 (0.0 - 1.0)，用于减速
+    pub max_speed: f32,               // 十字键最大速度
+    pub acceleration: f32,            // 十字键加速度
+    pub friction: f32,                // 摩擦力 (0.0 - 1.0)，用于减速
+
+    pub stick_curve: f32,             // 摇杆响应曲线幂次 (1.0=线性[直出直入，轻推就挺快], 2.0=平方[轻推很慢，后半段加速明显])
+    pub stick_responsiveness: f32,    // 速度逼近系数 (0.1~0.5, 越小过渡越平滑,加大更灵敏)
+    pub stick_max_speed_x: f32,       // 摇杆 X 轴最大速度
+    pub stick_max_speed_y: f32,       // 摇杆 Y 轴最大速度
+
+    left_stick_x : i16,
+    left_stick_y : i16,
+    right_stick_x : i16,
+    right_stick_y : i16,
 }
 
 impl VirtualMouse {
@@ -503,15 +470,43 @@ impl VirtualMouse {
             dpad_down: false,
             dpad_left: false,
             dpad_right: false,
-            left_trigger_active: false,
-            right_trigger_active: false,
             x: start_x,
             y: start_y,
             vx: 0.0,
             vy: 0.0,
-            max_speed: 14.0,      // 根据屏幕分辨率调整
-            acceleration: 1.0,    // 加速快慢
-            friction: 0.4,       // 松开按键后的减速系数 (越小停得越快)
+            stick_vx: 0.0,
+            stick_vy: 0.0,
+            max_speed: 14.0,             // 十字键最大移动速度
+            acceleration: 1.0,           // 十字键加速度
+            friction: 0.4,               // 松开按键后的减速系数 (越小停得越快)
+            stick_curve: 1.5,            // 略高于线性，轻推有区分度
+            stick_responsiveness: 0.5,   // 约 4 帧逼近 90% 目标速度
+            stick_max_speed_x: 14.0,     // 摇杆 X 轴最大速度
+            stick_max_speed_y: 14.0,     // 摇杆 Y 轴最大速度
+            left_stick_x :0,
+            left_stick_y :0,
+            right_stick_x :0,
+            right_stick_y :0,
+        }
+    }
+
+    pub fn handle_key_down(&mut self, keycode: Keycode) {
+        match keycode {
+            Keycode::Up => self.dpad_up = true,
+            Keycode::Down => self.dpad_down = true,
+            Keycode::Left => self.dpad_left = true,
+            Keycode::Right => self.dpad_right = true,
+            _ => {}
+        }
+    }
+
+    pub fn handle_key_up(&mut self, keycode: Keycode) {
+        match keycode {
+            Keycode::Up => self.dpad_up = false,
+            Keycode::Down => self.dpad_down = false,
+            Keycode::Left => self.dpad_left = false,
+            Keycode::Right => self.dpad_right = false,
+            _ => {}
         }
     }
 
@@ -552,52 +547,58 @@ impl VirtualMouse {
         }
     }
 
-    // pub fn handle_axis(&mut self, axis: Axis, value: i16){
-    //     match axis {
-    //         Axis::LeftX => self.left_stick_x = value,
-    //         Axis::LeftY => self.left_stick_y = value,
-    //         Axis::RightX => self.right_stick_x = value,
-    //         Axis::RightY => self.right_stick_y = value,
-            
-    //     }
-    // }
+    pub fn handle_axis(&mut self, axis: Axis, value: i16){
+        match axis {
+            Axis::LeftX => self.left_stick_x = value,
+            Axis::LeftY => self.left_stick_y = value,
+            Axis::RightX => self.right_stick_x = value,
+            Axis::RightY => self.right_stick_y = value,
+            _ => {}
+        }
+    }
 
     // 根据摇杆状态更新鼠标位置
-    // pub fn left_stick_normalized(&mut self) -> (i16, i16) {
+    pub fn left_stick_normalized(&mut self, screen_w: f32, screen_h: f32) -> (f32, f32) {
+        let fx = self.left_stick_x as f32 / 32768.0;
+        let fy = self.left_stick_y as f32 / 32768.0;
+        let magnitude = f32::sqrt(fx * fx + fy * fy);
 
-    //     let (mut nx, mut ny ) = (0.0, 0.0);
-    //     // --- 径向死区（推荐用于 2D 移动）---
-    //     let fx = self.left_stick_x as f32 / 32768.0;
-    //     let fy = self.left_stick_y as f32 / 32768.0;
-    //     let magnitude = f32::sqrt(fx * fx + fy * fy);
+        if magnitude > DEAD_ZONE {
+            let norm_scale = (magnitude - DEAD_ZONE) / (1.0 - DEAD_ZONE);
+            let dir_x = fx / magnitude;
+            let dir_y = fy / magnitude;
 
-    //     if magnitude > DEAD_ZONE
-    //     {
-    //         // 重映射有效区域到 [0, 1]
-    //         let scale = (magnitude - DEAD_ZONE) / (1.0 - DEAD_ZONE);
-    //         // 保持方向，缩放幅度
-    //         nx = (fx / magnitude) * scale;
-    //         ny = (fy / magnitude) * scale;
-    //     }
+            let curved = norm_scale.powf(self.stick_curve);
 
-    //     // 应用灵敏度（注意：Y 轴反向，因为屏幕坐标向下为正）
-    //     self.joymouse_x += (nx * SENSITIVITY) as i16;
-    //     self.joymouse_y += (ny * SENSITIVITY) as i16;  // 减号：上推摇杆 → 鼠标向上（Y 减小）
+            let target_vx = dir_x * curved * self.stick_max_speed_x;
+            let target_vy = dir_y * curved * self.stick_max_speed_y;
 
-    //     // === 边界检测：限制在窗口内 ===
-    //     if self.joymouse_x < 0 { self.joymouse_x = 0;}
-    //     if self.joymouse_y < 0 { self.joymouse_y = 0;}
-    //     if self.joymouse_x >= SOURCE_WIDTH-8 {self.joymouse_x = SOURCE_WIDTH-8;}
-    //     if self.joymouse_y >= SOURCE_HEIGHT-8 {self.joymouse_y = SOURCE_HEIGHT-8;}
+            self.stick_vx += (target_vx - self.stick_vx) * self.stick_responsiveness;
+            self.stick_vy += (target_vy - self.stick_vy) * self.stick_responsiveness;
+        } else {
+            self.stick_vx = 0.0;
+            self.stick_vy = 0.0;
+        }
 
-    //     (self.joymouse_x, self.joymouse_y)
-    // }
+        self.stick_vx = self.stick_vx.clamp(-self.stick_max_speed_x, self.stick_max_speed_x);
+        self.stick_vy = self.stick_vy.clamp(-self.stick_max_speed_y, self.stick_max_speed_y);
+
+        if self.stick_vx.abs() < 0.01 { self.stick_vx = 0.0; }
+        if self.stick_vy.abs() < 0.01 { self.stick_vy = 0.0; }
+
+        self.x += self.stick_vx;
+        self.y += self.stick_vy;
+
+        self.x = self.x.clamp(15.0, screen_w - 15.0);
+        self.y = self.y.clamp(15.0, screen_h - 15.0);
+
+        (self.x, self.y)
+    }
 
 
     /// 核心函数：根据手柄按钮状态更新鼠标坐标
     /// 
     /// 参数:
-    /// - `dt`: 时间增量 (可选，如果想做帧率无关移动)，这里简化为每帧调用
     /// - `screen_w`, `screen_h`: 屏幕边界，防止越界
     /// 
     /// 返回: 更新后的 (x, y) 坐标

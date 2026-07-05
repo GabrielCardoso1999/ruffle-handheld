@@ -133,6 +133,7 @@ use std::fs::File;
 use std::io::{Read, Error};  
 use std::path::Path;  
 use std::path::PathBuf;
+use ruffle_render::quality::StageQuality;
   
 fn read_file_to_vec<P: AsRef<Path>>(path: P) -> Result<Vec<u8>, Error> {  
     let mut file = File::open(path)?;  
@@ -163,6 +164,9 @@ struct Opt {
 
     #[clap(short = 'H', long = "height", default_value = "480")]
     height: u32,
+
+    #[clap(short = 'Q', long = "quality", default_value = "default")]
+    quality: String,
 
     #[clap(long = "no-audio", action)]
     no_audio: bool,
@@ -200,13 +204,17 @@ async fn main() -> Result<(), String> {
 
 	let mut last_frame_time = Instant::now();
     let mut last_time = Instant::now();
-    let mut next_frame_time = Some(Instant::now());
 
     let sdl_context = sdl2::init()?;
     
     let game_controller_subsystem = sdl_context.game_controller().unwrap();
 
     let (width,height)=(opt.width as u32, opt.height as u32);
+    let quality : StageQuality = match opt.quality.as_str() {
+        "low" => StageQuality::Low,
+        "medium" => StageQuality::Medium,
+        _ => StageQuality::default()
+    };
 
     unsafe {make_current();}
     let egl = unsafe { khronos_egl::DynamicInstance::<khronos_egl::EGL1_4>::load_required().expect("load EGL1.4 err") };
@@ -236,7 +244,7 @@ async fn main() -> Result<(), String> {
 	if playerbox.is_none() {
 
         let renderer = unsafe {
-            GlRenderBackend::new(gl, width, height).unwrap()
+            GlRenderBackend::new(gl, width, height, quality).unwrap()
         };
 
 		println!("render {}",renderer.debug_info().to_string());
@@ -346,7 +354,6 @@ async fn main() -> Result<(), String> {
 		player_lock.set_viewport_dimensions(dimensions);
 
 		last_frame_time = Instant::now();
-		next_frame_time = Some(Instant::now());
 
 		println!("MOVIE STARTED");
 	}
@@ -507,7 +514,7 @@ async fn main() -> Result<(), String> {
                 // 控制器轴移动（摇杆）
                 Event::ControllerAxisMotion { axis, value, .. } => {
                     //println!("轴移动: {:?} = {}", axis, value);
-                    //v_mouse.handle_axis(axis, value);
+                    v_mouse.handle_axis(axis, value);
 
                     match axis {
                         Axis::TriggerLeft => {
@@ -615,17 +622,15 @@ async fn main() -> Result<(), String> {
 
         if use_mouse
         {
-            // let (lx, ly) = v_mouse.left_stick_normalized();
-            // mouse_x = lx as f32;
-            // mouse_y = ly as f32;
+            (mouse_x, mouse_y) = v_mouse.left_stick_normalized(width as f32, height as f32);
             (mouse_x, mouse_y) = v_mouse.update(width as f32, height as f32);
+            let ruffle_event = PlayerEvent::MouseMove { x: mouse_x as f64, y: mouse_y as f64 };
+            if let Some(player) = playerbox.as_ref() {
+                player.player.lock().unwrap().handle_event(ruffle_event);
+            }
         }
         
         //处理往sender里发的事件
-        // match receiver.recv_timeout(
-        //         next_frame_time
-        //             .and_then(|next| next.checked_duration_since(last_frame_time))
-        //             .unwrap_or_else(|| Duration::from_millis(100),)) 
         match receiver.try_recv()
         {
             Err(_) => {}
@@ -695,11 +700,8 @@ async fn main() -> Result<(), String> {
                 if let Ok(mut player) = player.player.lock() {
                     //tick对运行帧率进行控制，跟渲染频率是两部分
                     player.tick(FloatDuration::from_millis(dt as f64 / 1000.0));
-                    //next_frame_time = Some(new_time + player.time_til_next_frame());
                     needs_redraw = player.needs_render();
                 }
-            } else {
-                next_frame_time = None;
             }
         }
 
@@ -720,10 +722,6 @@ async fn main() -> Result<(), String> {
 					unsafe {display_output_flip();}
                 }
             }
-            
-            
-           
-
         }
 
         // 获取当前时间  

@@ -129,6 +129,8 @@ use std::fs::File;
 use std::io::{Error, Read};
 use std::path::Path;
 use std::path::PathBuf;
+use ruffle_render::quality::StageQuality;
+use sysinfo::{System};
 
 fn read_file_to_vec<P: AsRef<Path>>(path: P) -> Result<Vec<u8>, Error> {
     let mut file = File::open(path)?;
@@ -150,6 +152,9 @@ struct Opt {
     #[clap(short = 'H', long = "height", default_value = "480")]
     height: u32,
 
+    #[clap(short = 'Q', long = "quality", default_value = "default")]
+    quality: String,
+
     #[clap(long = "no-audio", action)]
     no_audio: bool,
 }
@@ -163,7 +168,20 @@ const TRIGGER_RELEASE_THRESHOLD:i16 = 0x5000;  // 释放阈值（必须 <= PRESS
 async fn main() -> Result<(), String> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
 
-    let mut count = 0;
+    // 创建 System 实例并刷新系统信息
+    let mut system = System::new_all();
+    system.refresh_all();
+
+    // 获取系统内存信息（sysinfo 返回的单位为字节，需除以 1024 转换为 MB）
+    let total_memory = system.total_memory() / 1024 / 1024;
+    let used_memory = system.used_memory() / 1024 / 1024;
+    let available_memory = system.available_memory() / 1024 / 1024;
+
+    // 打印内存信息
+    println!("=== 系统内存信息 ===");
+    println!("总内存: {} MB", total_memory);
+    println!("已用内存: {} MB", used_memory);
+    println!("剩余可用内存: {} MB", available_memory);
 
     let opt: Opt = Opt::parse();
     let swf_path = opt.swf.canonicalize().unwrap_or_else(|_| opt.swf.clone());
@@ -182,13 +200,17 @@ async fn main() -> Result<(), String> {
 
     let mut last_frame_time = Instant::now();
     let mut last_time = Instant::now();
-    let mut next_frame_time = Some(Instant::now());
 
     let sdl_context = sdl2::init()?;
     let video_subsystem = sdl_context.video().unwrap();
     let game_controller_subsystem = sdl_context.game_controller().unwrap();
 
     let (width, height) = (opt.width as u32, opt.height as u32);
+    let quality : StageQuality = match opt.quality.as_str() {
+        "low" => StageQuality::Low,
+        "medium" => StageQuality::Medium,
+        _ => StageQuality::default()
+    };
 
     let gl_attr = video_subsystem.gl_attr();
     gl_attr.set_context_profile(GLProfile::Core);
@@ -203,8 +225,8 @@ async fn main() -> Result<(), String> {
     log::info!("gl_create_context 1");
 
     // 设置 framebuffer 属性（非常重要！）
-    gl_attr.set_double_buffer(true);
-    gl_attr.set_depth_size(24);
+    //gl_attr.set_double_buffer(true);
+    //gl_attr.set_depth_size(24);
     gl_attr.set_stencil_size(8);
     gl_attr.set_red_size(8);
     gl_attr.set_green_size(8);
@@ -233,7 +255,7 @@ async fn main() -> Result<(), String> {
     };
 
     if playerbox.is_none() {
-        let renderer = unsafe { GlRenderBackend::new(gl, width, height).unwrap() };
+        let renderer = unsafe { GlRenderBackend::new(gl, width, height, quality).unwrap() };
 
         println!("render {}", renderer.debug_info().to_string());
         let movie_url = Url::from_file_path(&swf_path).unwrap();
@@ -339,7 +361,6 @@ async fn main() -> Result<(), String> {
         player_lock.set_viewport_dimensions(dimensions);
 
         last_frame_time = Instant::now();
-        next_frame_time = Some(Instant::now());
 
         println!("MOVIE STARTED");
     }
@@ -518,6 +539,7 @@ async fn main() -> Result<(), String> {
                 }
 
                 Event::KeyDown { keycode, .. } => {
+                    v_mouse.handle_key_down(keycode.unwrap());
                     if let Some(player) = playerbox.as_ref() {
                         if let Some(Keycode::Escape) = keycode {
                             println!("quit");
@@ -526,6 +548,18 @@ async fn main() -> Result<(), String> {
 
                         if let Some(Keycode::Y) = keycode {
                             use_mouse = !use_mouse;
+                        }
+
+                        if use_mouse && Keycode::M == keycode.unwrap() {
+                            let ruffle_event = PlayerEvent::MouseDown {
+                                //按下鼠标左键
+                                x: mouse_x as f64,
+                                y: mouse_y as f64,
+                                button: RMouseBtn::Left, // TODO
+                                index: None,             // TODO
+                            };
+                            player.player.lock().unwrap().handle_event(ruffle_event);
+                            println!("按下鼠标 mouse_x: {}, mouse_y:{}", mouse_x, mouse_y);
                         }
 
                         match keycodes::sdl2_keycode_to_ruffle_key_descriptor(keycode.unwrap()) {
@@ -556,7 +590,20 @@ async fn main() -> Result<(), String> {
                 }
 
                 Event::KeyUp { keycode, .. } => {
+                    v_mouse.handle_key_up(keycode.unwrap());
+
                     if let Some(player) = playerbox.as_ref() {
+
+                        if use_mouse && Keycode::M == keycode.unwrap() {
+                            let ruffle_event = PlayerEvent::MouseUp {
+                                x: mouse_x as f64,
+                                y: mouse_y as f64,
+                                button: RMouseBtn::Left, // TODO
+                            };
+                            player.player.lock().unwrap().handle_event(ruffle_event);
+                            println!("释放鼠标 mouse_x: {}, mouse_y:{}", mouse_x, mouse_y);
+                        }
+
                         match keycodes::sdl2_keycode_to_ruffle_key_descriptor(keycode.unwrap()) {
                             Some(key_descriptor) => {
                                 // 如果元组成功解构，发送键盘事件
@@ -685,7 +732,7 @@ async fn main() -> Result<(), String> {
                 // 控制器轴移动（摇杆）
                 Event::ControllerAxisMotion { axis, value, .. } => {
                     //println!("轴移动: {:?} = {}", axis, value);
-                    //v_mouse.handle_axis(axis, value);
+                    v_mouse.handle_axis(axis, value);
 
                     match axis {
                         Axis::TriggerLeft => {
@@ -793,17 +840,15 @@ async fn main() -> Result<(), String> {
 
         if use_mouse
         {
-            // let (lx, ly) = v_mouse.left_stick_normalized();
-            // mouse_x = lx as f32;
-            // mouse_y = ly as f32;
+            (mouse_x, mouse_y) = v_mouse.left_stick_normalized(width as f32, height as f32);
             (mouse_x, mouse_y) = v_mouse.update(width as f32, height as f32);
+            let ruffle_event = PlayerEvent::MouseMove { x: mouse_x as f64, y: mouse_y as f64 };
+            if let Some(player) = playerbox.as_ref() {
+                player.player.lock().unwrap().handle_event(ruffle_event);
+            }
         }
 
         //处理往sender里发的事件
-        // match receiver.recv_timeout(
-        //         next_frame_time
-        //             .and_then(|next| next.checked_duration_since(last_frame_time))
-        //             .unwrap_or_else(|| Duration::from_millis(100),))
         match receiver.try_recv() {
             Err(_) => {}
             Ok(RuffleEvent::TaskPoll(task)) => {
@@ -869,33 +914,20 @@ async fn main() -> Result<(), String> {
             if let Some(player) = playerbox.as_ref() {
                 if let Ok(mut player) = player.player.lock() {
                     player.tick(FloatDuration::from_millis(dt as f64 / 1000.0));
-                    //next_frame_time = Some(new_time + player.time_til_next_frame());
                     needs_redraw = player.needs_render();
-                    // let audio = player
-                    //     .audio_mut()
-                    //     .downcast_mut::<CpalAudioBackend>()
-                    //     .unwrap();
-                    // audio.recreate_stream_if_needed();
                 }
-            } else {
-                next_frame_time = None;
             }
         }
 
         if needs_redraw {
             if let Some(player) = playerbox.as_ref() {
                 if let Ok(mut player) = player.player.lock() {
-                    //count += 1;
-                    //player.render();
-                    //log::info!("render 1");
                     if use_mouse {
                         //println!("render_mouse mouse_x: {}, mouse_y:{}", mouse_x, mouse_y);
                         player.render_mouse(mouse_x, mouse_y);
                     } else {
                         player.render();
                     }
-
-                    //if count == 20 { break 'running; }
                 }
             }
             window.gl_swap_window();

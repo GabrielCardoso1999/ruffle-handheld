@@ -131,8 +131,8 @@ Select=K
 ## 使用示例
 
 ```bash
-# W*H为屏幕分辨率
-./sdl2test-u game.swf -W 640 -H 480
+# W*H为屏幕分辨率 Q为渲染质量（low/medium/high，默认是high）
+./sdl2test-u game.swf -W 640 -H 480 -Q low
 ```
 
 
@@ -284,8 +284,8 @@ Select=K
 ## Usage Example
 
 ```bash
-# W*H is the screen resolution
-./sdl2test-u game.swf -W 640 -H 480
+# W*H is the screen resolution, Q is the render quality(low/medium/high)
+./sdl2test-u game.swf -W 640 -H 480 -Q low
 ```
 
 ## License
