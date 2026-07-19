@@ -1,8 +1,12 @@
 use sdl2::keyboard::Keycode;
 use sdl2::controller::{Button, Axis};
 use ruffle_core::events::{KeyDescriptor, KeyLocation, LogicalKey, NamedKey, PhysicalKey};
+use std::time::Instant;
 
-const DEAD_ZONE:f32   =   0.15;   // 摇杆径向死区（0.0 ～ 1.0）
+const DEAD_ZONE: f32 = 0.15; // 摇杆径向死区（0.0 ～ 1.0）
+const MAX_UPDATE_DELTA_SECONDS: f32 = 1.0 / 30.0;
+const STOP_SPEED: f32 = 0.5;
+const STICK_RELEASE_RESPONSE_MULTIPLIER: f32 = 2.5;
 
 pub fn sdl2_keycode_to_ruffle_key_descriptor(key: Keycode) -> Option<KeyDescriptor> {
     // TODO: Maybe do something with `android.scan_code()`?
@@ -442,20 +446,21 @@ pub struct VirtualMouse {
 
     pub x: f32,
     pub y: f32,
-    // 当前的移动速度 (像素/帧)
+    // 当前的移动速度（像素/秒）
     vx: f32,
     vy: f32,
     stick_vx: f32,
     stick_vy: f32,
+    last_update: Instant,
     // 配置参数
-    pub max_speed: f32,               // 十字键最大速度
-    pub acceleration: f32,            // 十字键加速度
-    pub friction: f32,                // 摩擦力 (0.0 - 1.0)，用于减速
+    pub max_speed: f32,               // 十字键最大速度（像素/秒）
+    pub acceleration: f32,            // 十字键加速度（像素/秒²）
+    pub friction: f32,                // 十字键松开后的阻尼率（/秒）
 
     pub stick_curve: f32,             // 摇杆响应曲线幂次 (1.0=线性[直出直入，轻推就挺快], 2.0=平方[轻推很慢，后半段加速明显])
-    pub stick_responsiveness: f32,    // 速度逼近系数 (0.1~0.5, 越小过渡越平滑,加大更灵敏)
-    pub stick_max_speed_x: f32,       // 摇杆 X 轴最大速度
-    pub stick_max_speed_y: f32,       // 摇杆 Y 轴最大速度
+    pub stick_responsiveness: f32,    // 速度逼近目标的指数响应率（/秒）
+    pub stick_max_speed_x: f32,       // 摇杆 X 轴最大速度（像素/秒）
+    pub stick_max_speed_y: f32,       // 摇杆 Y 轴最大速度（像素/秒）
 
     left_stick_x : i16,
     left_stick_y : i16,
@@ -476,13 +481,14 @@ impl VirtualMouse {
             vy: 0.0,
             stick_vx: 0.0,
             stick_vy: 0.0,
-            max_speed: 14.0,             // 十字键最大移动速度
-            acceleration: 1.0,           // 十字键加速度
-            friction: 0.4,               // 松开按键后的减速系数 (越小停得越快)
-            stick_curve: 1.5,            // 略高于线性，轻推有区分度
-            stick_responsiveness: 0.5,   // 约 4 帧逼近 90% 目标速度
-            stick_max_speed_x: 14.0,     // 摇杆 X 轴最大速度
-            stick_max_speed_y: 14.0,     // 摇杆 Y 轴最大速度
+            last_update: Instant::now(),
+            max_speed: 840.0,            // 等价于原来 60 FPS 下的 14 像素/帧，最大像素/秒
+            acceleration: 3600.0,
+            friction: 18.0,
+            stick_curve: 1.5,            // 略高于线性，轻推有区分度，越大，轻推越精细
+            stick_responsiveness: 15.0,  // 越大越跟手，越小越柔和
+            stick_max_speed_x: 840.0,   // 最大横向像素/秒
+            stick_max_speed_y: 840.0,
             left_stick_x :0,
             left_stick_y :0,
             right_stick_x :0,
@@ -557,42 +563,37 @@ impl VirtualMouse {
         }
     }
 
-    // 根据摇杆状态更新鼠标位置
-    pub fn left_stick_normalized(&mut self, screen_w: f32, screen_h: f32) -> (f32, f32) {
-        let fx = self.left_stick_x as f32 / 32768.0;
-        let fy = self.left_stick_y as f32 / 32768.0;
-        let magnitude = f32::sqrt(fx * fx + fy * fy);
-
-        if magnitude > DEAD_ZONE {
-            let norm_scale = (magnitude - DEAD_ZONE) / (1.0 - DEAD_ZONE);
-            let dir_x = fx / magnitude;
-            let dir_y = fy / magnitude;
-
-            let curved = norm_scale.powf(self.stick_curve);
-
-            let target_vx = dir_x * curved * self.stick_max_speed_x;
-            let target_vy = dir_y * curved * self.stick_max_speed_y;
-
-            self.stick_vx += (target_vx - self.stick_vx) * self.stick_responsiveness;
-            self.stick_vy += (target_vy - self.stick_vy) * self.stick_responsiveness;
+    fn normalize_axis(value: i16) -> f32 {
+        if value >= 0 {
+            value as f32 / i16::MAX as f32
         } else {
-            self.stick_vx = 0.0;
-            self.stick_vy = 0.0;
+            value as f32 / -(i16::MIN as f32)
+        }
+    }
+
+    // 将左摇杆转换为经过径向死区和曲线处理的单位向量。
+    // 对角线输入会被限制在单位圆内，避免对角线移动比单轴更快。
+    pub fn left_stick_normalized(&self) -> (f32, f32) {
+        let fx = Self::normalize_axis(self.left_stick_x);
+        let fy = Self::normalize_axis(self.left_stick_y);
+        let magnitude = fx.hypot(fy);
+
+        if magnitude <= DEAD_ZONE {
+            return (0.0, 0.0);
         }
 
-        self.stick_vx = self.stick_vx.clamp(-self.stick_max_speed_x, self.stick_max_speed_x);
-        self.stick_vy = self.stick_vy.clamp(-self.stick_max_speed_y, self.stick_max_speed_y);
+        let remapped_magnitude = ((magnitude.min(1.0) - DEAD_ZONE) / (1.0 - DEAD_ZONE))
+            .clamp(0.0, 1.0)
+            .powf(self.stick_curve);
 
-        if self.stick_vx.abs() < 0.01 { self.stick_vx = 0.0; }
-        if self.stick_vy.abs() < 0.01 { self.stick_vy = 0.0; }
+        (
+            fx / magnitude * remapped_magnitude,
+            fy / magnitude * remapped_magnitude,
+        )
+    }
 
-        self.x += self.stick_vx;
-        self.y += self.stick_vy;
-
-        self.x = self.x.clamp(15.0, screen_w - 15.0);
-        self.y = self.y.clamp(15.0, screen_h - 15.0);
-
-        (self.x, self.y)
+    pub fn reset_timing(&mut self) {
+        self.last_update = Instant::now();
     }
 
 
@@ -603,6 +604,13 @@ impl VirtualMouse {
     /// 
     /// 返回: 更新后的 (x, y) 坐标
     pub fn update(&mut self, screen_w: f32, screen_h: f32) -> (f32, f32) {
+        let now = Instant::now();
+        let dt = now
+            .duration_since(self.last_update)
+            .as_secs_f32()
+            .min(MAX_UPDATE_DELTA_SECONDS);
+        self.last_update = now;
+
         let mut input_x = 0.0;
         let mut input_y = 0.0;
 
@@ -620,18 +628,24 @@ impl VirtualMouse {
             input_x += 1.0;
         }
 
-        // 2. 应用加速度
+        // 对角线十字键输入也限制在单位圆内。
+        let input_magnitude = f32::hypot(input_x, input_y);
+        if input_magnitude > 1.0 {
+            input_x /= input_magnitude;
+            input_y /= input_magnitude;
+        }
+
+        // 2. 以时间为基准应用十字键加速度和阻尼。
         if input_x != 0.0 {
-            self.vx += input_x * self.acceleration;
+            self.vx += input_x * self.acceleration * dt;
         } else {
-            // 如果没有输入，应用摩擦力
-            self.vx *= self.friction;
+            self.vx *= (-self.friction * dt).exp();
         }
 
         if input_y != 0.0 {
-            self.vy += input_y * self.acceleration;
+            self.vy += input_y * self.acceleration * dt;
         } else {
-            self.vy *= self.friction;
+            self.vy *= (-self.friction * dt).exp();
         }
 
         // 3. 限制最大速度 (Clamping)
@@ -639,14 +653,41 @@ impl VirtualMouse {
         self.vy = self.vy.clamp(-self.max_speed, self.max_speed);
 
         // 4. 停止微小移动 (避免浮点数误差导致永远不停)
-        if self.vx.abs() < 0.01 { self.vx = 0.0; }
-        if self.vy.abs() < 0.01 { self.vy = 0.0; }
+        if self.vx.abs() < STOP_SPEED { self.vx = 0.0; }
+        if self.vy.abs() < STOP_SPEED { self.vy = 0.0; }
 
-        // 5. 更新位置
-        self.x += self.vx;
-        self.y += self.vy;
+        // 5. 摇杆速度使用与帧率无关的指数平滑，松开时也会平滑减速。
+        let (stick_x, stick_y) = self.left_stick_normalized();
+        let target_stick_vx = stick_x * self.stick_max_speed_x;
+        let target_stick_vy = stick_y * self.stick_max_speed_y;
+        let response_x = if target_stick_vx == 0.0 {
+            self.stick_responsiveness * STICK_RELEASE_RESPONSE_MULTIPLIER
+        } else {
+            self.stick_responsiveness
+        };
+        let response_y = if target_stick_vy == 0.0 {
+            self.stick_responsiveness * STICK_RELEASE_RESPONSE_MULTIPLIER
+        } else {
+            self.stick_responsiveness
+        };
+        let stick_alpha_x = 1.0 - (-response_x * dt).exp();
+        let stick_alpha_y = 1.0 - (-response_y * dt).exp();
 
-        // 6. 边界检查 (防止移出屏幕)
+        self.stick_vx += (target_stick_vx - self.stick_vx) * stick_alpha_x;
+        self.stick_vy += (target_stick_vy - self.stick_vy) * stick_alpha_y;
+
+        if target_stick_vx == 0.0 && self.stick_vx.abs() < STOP_SPEED {
+            self.stick_vx = 0.0;
+        }
+        if target_stick_vy == 0.0 && self.stick_vy.abs() < STOP_SPEED {
+            self.stick_vy = 0.0;
+        }
+
+        // 6. 按经过的实际时间更新亚像素位置。
+        self.x += (self.vx + self.stick_vx) * dt;
+        self.y += (self.vy + self.stick_vy) * dt;
+
+        // 7. 边界检查 (防止移出屏幕)
         self.x = self.x.clamp(15.0, screen_w - 15.0);
         self.y = self.y.clamp(15.0, screen_h - 15.0);
 

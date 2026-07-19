@@ -178,7 +178,7 @@ struct Opt {
 
 
 //const TARGET_FPS: u64 = 60; // 目标帧率  
-const FRAME_TIME: Duration = Duration::from_millis(16);
+const FRAME_TIME: Duration = Duration::from_nanos(16_666_667);
 const TRIGGER_PRESS_THRESHOLD:i16 = 0x7000;  // 按下阈值
 const TRIGGER_RELEASE_THRESHOLD:i16 = 0x5000;  // 释放阈值（必须 <= PRESS）
 
@@ -205,7 +205,6 @@ async fn main() -> Result<(), String> {
     });
 
 	let mut last_frame_time = Instant::now();
-    let mut last_time = Instant::now();
 
     let sdl_context = sdl2::init()?;
     
@@ -611,13 +610,17 @@ async fn main() -> Result<(), String> {
             }
         }
 
-        if use_mouse
-        {
-            //(mouse_x, mouse_y) = v_mouse.left_stick_normalized(width as f32, height as f32);
+        if use_mouse {
+            let previous_mouse_position = (mouse_x, mouse_y);
             (mouse_x, mouse_y) = v_mouse.update(width as f32, height as f32);
+            needs_redraw |= (mouse_x, mouse_y) != previous_mouse_position;
             let ruffle_event = PlayerEvent::MouseMove { x: mouse_x as f64, y: mouse_y as f64 };
             if let Some(player) = playerbox.as_ref() {
                 player.player.lock().unwrap().handle_event(ruffle_event);
+            }
+            else {
+                // 再次启用虚拟鼠标时不累加停用期间的时间，避免首帧跳变。
+                v_mouse.reset_timing();
             }
         }
         
@@ -683,15 +686,15 @@ async fn main() -> Result<(), String> {
             }
         }
 
-        let new_time = Instant::now();
-        let dt = new_time.duration_since(last_frame_time).as_micros();
+        let tick_time = Instant::now();
+        let dt = tick_time.duration_since(last_frame_time).as_micros();
         if dt > 0 {
-            last_frame_time = new_time;
+            last_frame_time = tick_time;
             if let Some(player) = playerbox.as_ref() {
                 if let Ok(mut player) = player.player.lock() {
                     //tick对运行帧率进行控制，跟渲染频率是两部分
                     player.tick(FloatDuration::from_millis(dt as f64 / 1000.0));
-                    needs_redraw = player.needs_render();
+                    needs_redraw |= player.needs_render();
                 }
             }
         }
@@ -715,18 +718,24 @@ async fn main() -> Result<(), String> {
             }
         }
 
-        // 获取当前时间  
-        let now = Instant::now();
-        // 计算帧耗时  
-        let elapsed = now.duration_since(last_time);  
-  
-        // 如果帧耗时小于目标帧时间，则进行延迟  
-        if elapsed < FRAME_TIME {
-            //log::info!("等待"); 
-            sleep(FRAME_TIME - elapsed);  
+        // Player 会根据 SWF 帧率、帧累加器和 Flash timer 计算下次唤醒时间。
+        // deadline 以 tick_time 为基准，因此 render/swap 的耗时会自动从等待时间中扣除。
+        let mut time_until_next_frame = FRAME_TIME;
+        if let Some(player) = playerbox.as_ref() {
+            if let Ok(player) = player.player.lock() {
+                time_until_next_frame = player.time_til_next_frame();
+            }
         }
-        // 更新上一次帧时间  
-        last_time = Instant::now();
+        if use_mouse {
+            // 虚拟鼠标需要稳定的输入采样频率，不跟随低帧率 SWF 一起降到 12/24 Hz。
+            time_until_next_frame = time_until_next_frame.min(FRAME_TIME);
+        }
+
+        let next_frame_deadline = tick_time + time_until_next_frame;
+        let wait_duration = next_frame_deadline.saturating_duration_since(Instant::now());
+        if !wait_duration.is_zero() {
+            sleep(wait_duration);
+        }
     }
 
     Ok(())

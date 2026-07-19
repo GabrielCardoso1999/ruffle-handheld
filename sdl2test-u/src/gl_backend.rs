@@ -16,7 +16,7 @@ use ruffle_render::bitmap::{
     Bitmap, BitmapFormat, BitmapHandle, BitmapHandleImpl, BitmapSource, PixelRegion, PixelSnapping,
     RgbaBufRead, SyncHandle,
 };
-use ruffle_render::commands::{CommandHandler, CommandList, RenderBlendMode};
+use ruffle_render::commands::{Command, CommandHandler, CommandList, RenderBlendMode};
 use ruffle_render::error::Error as BitmapError;
 use ruffle_render::filters::{DisplacementMapFilterMode, Filter};
 use ruffle_render::matrix::Matrix;
@@ -47,7 +47,26 @@ const FILTER_DISPLACEMENT_MAP_FRAGMENT_GLSL: &str =
 const NUM_VERTEX_ATTRIBUTES: u32 = 2;
 const MAX_GRADIENT_COLORS: usize = 15;
 const MAX_SCRATCH_TEXTURES: usize = 16;
+const MAX_SCRATCH_TEXTURE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_RETAINED_SCRATCH_TEXTURE_BYTES: usize = 32 * 1024 * 1024;
+const DOWNSAMPLED_BLUR_THRESHOLD: f32 = 32.0;
+const LARGE_BLUR_PIXEL_THRESHOLD: u64 = 1280 * 720;
+const VERY_LARGE_BLUR_PIXEL_THRESHOLD: u64 = 1920 * 1080;
+const LARGE_BLUR_STRENGTH_THRESHOLD: f32 = 16.0;
+const BLUR_WORKLOAD_DOWNSAMPLE_2X: f64 = 2_000_000.0;
+const BLUR_WORKLOAD_DOWNSAMPLE_4X: f64 = 8_000_000.0;
+const MAX_BLUR_DOWNSAMPLE_FACTOR: u32 = 4;
 const MAX_REUSABLE_PBOS: usize = 8;
+const MAX_REUSABLE_PBO_BYTES: usize = 32 * 1024 * 1024;
+const MAX_PENDING_READBACKS: usize = 8;
+const MAX_PENDING_READBACK_BYTES: usize = 64 * 1024 * 1024;
+const READBACK_WAIT_SLICE_NS: i32 = 1_000_000;
+const MAX_UPLOAD_PBOS: usize = 3;
+const DIRECT_RGBA_UPLOAD_MAX_BYTES: usize = 64 * 1024;
+const SCRATCH_TEXTURE_BUCKET_SIZE: u32 = 64;
+const MAX_STENCIL_POOL_ENTRIES: usize = 16;
+const MAX_STENCIL_POOL_BYTES: usize = 64 * 1024 * 1024;
+const STENCIL_BUCKET_SIZE: i32 = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MaskState {
@@ -81,9 +100,6 @@ impl From<TessVertex> for Vertex {
 pub struct GlRenderBackend {
     gl: Arc<glow::Context>,
 
-    msaa_buffers: Option<MsaaBuffers>,
-    msaa_sample_count: u32,
-
     quality: StageQuality,
     force_quality: StageQuality,
 
@@ -115,6 +131,8 @@ pub struct GlRenderBackend {
     blend_modes: Vec<RenderBlendMode>,
     mult_color: Option<[f32; 4]>,
     add_color: Option<[f32; 4]>,
+    active_gradient: *const Gradient,
+    active_bitmap_draw: *const BitmapDraw,
 
     renderbuffer_width: i32,
     renderbuffer_height: i32,
@@ -126,9 +144,12 @@ pub struct GlRenderBackend {
     offscreen_fbo: glow::Framebuffer,
     offscreen_stencil_rbo: glow::Renderbuffer,
     offscreen_stencil_size: (i32, i32),
+    stencil_buffer_pool: Vec<StencilBuffer>,
     active_texture_2d: Cell<Option<glow::Texture>>,
+    active_vertex_array: Cell<Option<glow::VertexArray>>,
     pending_readbacks: HashMap<u64, PendingReadback>,
     reusable_readback_pbos: Vec<ReadbackPbo>,
+    upload_pbos: Vec<UploadPbo>,
     texture_resources: Vec<TextureResource>,
     scratch_texture_pool: Vec<ScratchTexture>,
     next_readback_id: u64,
@@ -553,18 +574,17 @@ enum DrawType {
     Bitmap(BitmapDraw),
 }
 
-struct MsaaBuffers {
-    color_renderbuffer: glow::Renderbuffer,
-    stencil_renderbuffer: glow::Renderbuffer,
-    render_framebuffer: glow::Framebuffer,
-    color_framebuffer: glow::Framebuffer,
-    framebuffer_texture: glow::Texture,
-}
-
 #[derive(Debug)]
 struct ReadbackPbo {
     buffer: glow::Buffer,
     size_bytes: usize,
+}
+
+#[derive(Debug)]
+struct UploadPbo {
+    buffer: glow::Buffer,
+    size_bytes: usize,
+    fence: Option<glow::Fence>,
 }
 
 #[derive(Debug)]
@@ -582,6 +602,13 @@ struct PendingReadback {
     token: Arc<()>,
 }
 
+#[derive(Debug)]
+struct StencilBuffer {
+    renderbuffer: glow::Renderbuffer,
+    width: i32,
+    height: i32,
+}
+
 #[derive(Clone, Copy, Debug)]
 enum GlTarget {
     DefaultFramebuffer,
@@ -595,6 +622,7 @@ struct GlSurface {
     height: i32,
     clear_color: Option<[f32; 4]>,
     y_flip: bool,
+    use_stencil: bool,
 }
 
 #[derive(Debug)]
@@ -824,8 +852,6 @@ impl GlRenderBackend {
 
         let mut renderer = Self {
             gl,
-            msaa_buffers: None,
-            msaa_sample_count: quality.sample_count(),
             quality: quality,
             force_quality: quality,
             color_program,
@@ -855,18 +881,31 @@ impl GlRenderBackend {
             blend_modes: vec![],
             mult_color: None,
             add_color: None,
+            active_gradient: std::ptr::null(),
+            active_bitmap_draw: std::ptr::null(),
             viewport_scale_factor: 1.0,
             max_texture_size,
             offscreen_fbo,
             offscreen_stencil_rbo,
             offscreen_stencil_size: (0, 0),
+            stencil_buffer_pool: Vec::new(),
             active_texture_2d: Cell::new(None),
+            active_vertex_array: Cell::new(None),
             pending_readbacks: HashMap::new(),
             reusable_readback_pbos: Vec::new(),
+            upload_pbos: Vec::new(),
             texture_resources: Vec::new(),
             scratch_texture_pool: Vec::new(),
             next_readback_id: 1,
         };
+
+        unsafe {
+            renderer.gl.use_program(Some(renderer.bitmap_program.program));
+        }
+        renderer.bitmap_program.uniform1i(&renderer.gl, ShaderUniform::BitmapTexture, 0);
+        unsafe {
+            renderer.gl.use_program(None);
+        }
 
         renderer.push_blend_mode(RenderBlendMode::Builtin(BlendMode::Normal));
 
@@ -909,17 +948,6 @@ impl GlRenderBackend {
             Err(BitmapError::TooLarge)
         } else {
             Ok(())
-        }
-    }
-
-    // Clone helper for ShaderProgram
-    fn clone_program(program: &ShaderProgram) -> ShaderProgram {
-        ShaderProgram {
-            program: program.program,
-            uniforms: std::array::from_fn(|i| program.uniforms[i].clone()),
-            vertex_position_location: program.vertex_position_location,
-            vertex_color_location: program.vertex_color_location,
-            num_vertex_attributes: program.num_vertex_attributes,
         }
     }
 
@@ -1060,6 +1088,8 @@ impl GlRenderBackend {
 
             gl.bind_vertex_array(Some(vao));
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(vertex_buffer));
+            let buffer_size = attributes.iter().map(|(_, _, stride, _)| *stride).max().unwrap_or(0) * 4;
+            gl.buffer_data_size(glow::ARRAY_BUFFER, buffer_size, glow::DYNAMIC_DRAW);
             for (name, size, stride, offset) in attributes {
                 if let Some(location) = program.attribute(name) {
                     gl.vertex_attrib_pointer_f32(
@@ -1160,12 +1190,43 @@ impl GlRenderBackend {
         width: u32,
         height: u32,
     ) -> Result<ScratchTexture, BitmapError> {
-        if let Some(index) = self
+        let bucket_width = width.div_ceil(SCRATCH_TEXTURE_BUCKET_SIZE);
+        let bucket_height = height.div_ceil(SCRATCH_TEXTURE_BUCKET_SIZE);
+        let exact_index = self
             .scratch_texture_pool
             .iter()
-            .position(|texture| texture.width == width && texture.height == height)
-        {
-            return Ok(self.scratch_texture_pool.swap_remove(index));
+            .position(|texture| texture.width == width && texture.height == height);
+        let bucket_index = self
+            .scratch_texture_pool
+            .iter()
+            .enumerate()
+            .filter(|(_, texture)| {
+                texture.width.div_ceil(SCRATCH_TEXTURE_BUCKET_SIZE) == bucket_width
+                    && texture.height.div_ceil(SCRATCH_TEXTURE_BUCKET_SIZE) == bucket_height
+            })
+            .min_by_key(|(_, texture)| texture.width.saturating_mul(texture.height))
+            .map(|(index, _)| index);
+        if let Some(index) = exact_index.or(bucket_index) {
+            let mut texture = self.scratch_texture_pool.swap_remove(index);
+            if texture.width != width || texture.height != height {
+                self.bind_texture_2d(texture.texture);
+                unsafe {
+                    self.gl.tex_image_2d(
+                        glow::TEXTURE_2D,
+                        0,
+                        glow::RGBA8 as i32,
+                        width as i32,
+                        height as i32,
+                        0,
+                        glow::RGBA,
+                        glow::UNSIGNED_BYTE,
+                        None,
+                    );
+                }
+                texture.width = width;
+                texture.height = height;
+            }
+            return Ok(texture);
         }
 
         Ok(ScratchTexture {
@@ -1175,9 +1236,195 @@ impl GlRenderBackend {
         })
     }
 
+    fn wait_for_upload_pbo(&self, pbo: &mut UploadPbo) -> Result<(), BitmapError> {
+        if let Some(fence) = pbo.fence.take() {
+            loop {
+                let status = unsafe {
+                    self.gl.client_wait_sync(fence, glow::SYNC_FLUSH_COMMANDS_BIT, READBACK_WAIT_SLICE_NS)
+                };
+                if status == glow::ALREADY_SIGNALED || status == glow::CONDITION_SATISFIED {
+                    break;
+                }
+                if status == glow::WAIT_FAILED {
+                    unsafe {
+                        self.gl.delete_sync(fence);
+                        self.gl.delete_buffer(pbo.buffer);
+                    }
+                    return Err(BitmapError::Unimplemented("Upload PBO wait failed".into()));
+                }
+                std::thread::yield_now();
+            }
+            unsafe {
+                self.gl.delete_sync(fence);
+            }
+        }
+        Ok(())
+    }
+
+    fn acquire_upload_pbo(&mut self) -> Result<UploadPbo, BitmapError> {
+        if let Some(index) = self.upload_pbos.iter().position(|pbo| {
+            pbo.fence.map_or(true, |fence| {
+                let status = unsafe { self.gl.client_wait_sync(fence, 0, 0) };
+                status == glow::ALREADY_SIGNALED || status == glow::CONDITION_SATISFIED
+            })
+        }) {
+            let mut pbo = self.upload_pbos.swap_remove(index);
+            self.wait_for_upload_pbo(&mut pbo)?;
+            return Ok(pbo);
+        }
+
+        if self.upload_pbos.len() < MAX_UPLOAD_PBOS {
+            let buffer = unsafe {
+                self.gl.create_buffer().map_err(|_| {
+                    BitmapError::Unimplemented("Unable to create pixel unpack buffer".into())
+                })?
+            };
+            return Ok(UploadPbo {
+                buffer,
+                size_bytes: 0,
+                fence: None,
+            });
+        }
+
+        let mut pbo = self.upload_pbos.swap_remove(0);
+        self.wait_for_upload_pbo(&mut pbo)?;
+        Ok(pbo)
+    }
+
+    fn upload_bitmap_pbo(
+        &mut self,
+        bitmap: &Bitmap<'_>,
+        texture_width: u32,
+        texture_height: u32,
+        region: PixelRegion,
+        allocate: bool,
+    ) -> Result<(), BitmapError> {
+        let mut pbo = match self.acquire_upload_pbo() {
+            Ok(pbo) => pbo,
+            Err(error) => return Err(error),
+        };
+        let byte_len = rgba_texture_bytes(region.width(), region.height());
+        unsafe {
+            if allocate {
+                self.gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, None);
+                self.gl.tex_image_2d(
+                    glow::TEXTURE_2D,
+                    0,
+                    glow::RGBA8 as i32,
+                    texture_width as i32,
+                    texture_height as i32,
+                    0,
+                    glow::RGBA,
+                    glow::UNSIGNED_BYTE,
+                    None,
+                );
+            }
+            self.gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, Some(pbo.buffer));
+            if pbo.size_bytes < byte_len {
+                self.gl.buffer_data_size(glow::PIXEL_UNPACK_BUFFER, byte_len as i32, glow::STREAM_DRAW);
+                pbo.size_bytes = byte_len;
+            }
+            let ptr = self.gl.map_buffer_range(
+                glow::PIXEL_UNPACK_BUFFER,
+                0,
+                byte_len as i32,
+                glow::MAP_WRITE_BIT | glow::MAP_INVALIDATE_BUFFER_BIT,
+            );
+            if ptr.is_null() {
+                self.gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, None);
+                self.gl.delete_buffer(pbo.buffer);
+                return Err(BitmapError::Unimplemented("Failed to map upload PBO".into()));
+            }
+            let upload_slice = std::slice::from_raw_parts_mut(ptr, byte_len);
+            write_bitmap_rgba_region_to_slice(
+                upload_slice,
+                bitmap,
+                texture_width,
+                texture_height,
+                region,
+            );
+            self.gl.unmap_buffer(glow::PIXEL_UNPACK_BUFFER);
+            self.gl.tex_sub_image_2d(
+                glow::TEXTURE_2D,
+                0,
+                region.x_min as i32,
+                region.y_min as i32,
+                region.width() as i32,
+                region.height() as i32,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                glow::PixelUnpackData::BufferOffset(0),
+            );
+            pbo.fence = match self.gl.fence_sync(glow::SYNC_GPU_COMMANDS_COMPLETE, 0) {
+                Ok(fence) => Some(fence),
+                Err(error) => {
+                    self.gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, None);
+                    self.gl.delete_buffer(pbo.buffer);
+                    return Err(BitmapError::Unimplemented(error.into()));
+                }
+            };
+            self.gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, None);
+        }
+        self.upload_pbos.push(pbo);
+        Ok(())
+    }
+
+    fn upload_bitmap_region(
+        &mut self,
+        bitmap: &Bitmap<'_>,
+        texture_width: u32,
+        texture_height: u32,
+        region: PixelRegion,
+        allocate: bool,
+    ) -> Result<(), BitmapError> {
+        if !allocate
+            && bitmap.format() == BitmapFormat::Rgba
+            && bitmap.width() == texture_width
+            && bitmap.height() == texture_height
+            && rgba_texture_bytes(region.width(), region.height()) <= DIRECT_RGBA_UPLOAD_MAX_BYTES
+        {
+            unsafe {
+                self.gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, bitmap.width() as i32);
+                self.gl.pixel_store_i32(glow::UNPACK_SKIP_PIXELS, region.x_min as i32);
+                self.gl.pixel_store_i32(glow::UNPACK_SKIP_ROWS, region.y_min as i32);
+                self.gl.tex_sub_image_2d(
+                    glow::TEXTURE_2D,
+                    0,
+                    region.x_min as i32,
+                    region.y_min as i32,
+                    region.width() as i32,
+                    region.height() as i32,
+                    glow::RGBA,
+                    glow::UNSIGNED_BYTE,
+                    glow::PixelUnpackData::Slice(bitmap.data()),
+                );
+                self.gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, 0);
+                self.gl.pixel_store_i32(glow::UNPACK_SKIP_PIXELS, 0);
+                self.gl.pixel_store_i32(glow::UNPACK_SKIP_ROWS, 0);
+            }
+            return Ok(());
+        }
+        self.upload_bitmap_pbo(
+            bitmap,
+            texture_width,
+            texture_height,
+            region,
+            allocate,
+        )
+    }
+
     fn release_scratch_texture(&mut self, texture: ScratchTexture) {
+        if rgba_texture_bytes(texture.width, texture.height) > MAX_RETAINED_SCRATCH_TEXTURE_BYTES {
+            unsafe {
+                self.gl.delete_texture(texture.texture);
+            }
+            return;
+        }
+
         self.scratch_texture_pool.push(texture);
-        while self.scratch_texture_pool.len() > MAX_SCRATCH_TEXTURES {
+        while self.scratch_texture_pool.len() > MAX_SCRATCH_TEXTURES
+            || scratch_texture_pool_bytes(&self.scratch_texture_pool) > MAX_SCRATCH_TEXTURE_BYTES
+        {
             let idx = self
                 .scratch_texture_pool
                 .iter()
@@ -1327,7 +1574,7 @@ impl GlRenderBackend {
     }
 
     fn pick_two_textures_excluding(
-        textures: &[glow::Texture; 3],
+        textures: &[glow::Texture],
         excluded: &[glow::Texture],
     ) -> (glow::Texture, glow::Texture) {
         let mut picked = textures
@@ -1342,7 +1589,7 @@ impl GlRenderBackend {
 
     fn pick_output_texture(
         destination: glow::Texture,
-        textures: &[glow::Texture; 3],
+        textures: &[glow::Texture],
         excluded: &[glow::Texture],
     ) -> glow::Texture {
         if !excluded
@@ -1361,6 +1608,20 @@ impl GlRenderBackend {
                     .any(|excluded_texture| excluded_texture == texture)
             })
             .expect("missing output texture")
+    }
+
+    fn ensure_filter_scratch_textures(
+        &mut self,
+        textures: &mut Vec<ScratchTexture>,
+        width: u32,
+        height: u32,
+        count: usize,
+    ) -> Result<(), BitmapError> {
+        while textures.len() < count {
+            textures.push(self.acquire_scratch_texture(width, height)?);
+        }
+
+        Ok(())
     }
 
     fn render_filter_to_texture_region<F>(
@@ -1410,7 +1671,7 @@ impl GlRenderBackend {
             self.gl
                 .bind_buffer(glow::ARRAY_BUFFER, Some(quad_vertex_buffer));
             self.gl
-                .buffer_data_u8_slice(glow::ARRAY_BUFFER, vertex_data, glow::DYNAMIC_DRAW);
+                .buffer_sub_data_u8_slice(glow::ARRAY_BUFFER, 0, vertex_data);
         }
 
         let result = (|| {
@@ -1445,6 +1706,7 @@ impl GlRenderBackend {
             self.gl.enable(glow::BLEND);
             self.gl.active_texture(glow::TEXTURE0);
         }
+        self.active_vertex_array.set(None);
 
         if let Some(blend_mode) = self.blend_modes.last().cloned() {
             self.apply_blend_mode(blend_mode);
@@ -1494,6 +1756,7 @@ impl GlRenderBackend {
             self.gl.enable(glow::BLEND);
             self.gl.active_texture(glow::TEXTURE0);
         }
+        self.active_vertex_array.set(None);
 
         if let Some(blend_mode) = self.blend_modes.last().cloned() {
             self.apply_blend_mode(blend_mode);
@@ -1538,7 +1801,7 @@ impl GlRenderBackend {
             self.gl
                 .bind_buffer(glow::ARRAY_BUFFER, Some(quad_vertex_buffer));
             self.gl
-                .buffer_data_u8_slice(glow::ARRAY_BUFFER, vertex_data, glow::DYNAMIC_DRAW);
+                .buffer_sub_data_u8_slice(glow::ARRAY_BUFFER, 0, vertex_data);
         }
 
         configure(self)?;
@@ -1688,6 +1951,132 @@ impl GlRenderBackend {
         scratch_b: glow::Texture,
         filter: &swf::BlurFilter,
     ) -> Result<glow::Texture, BitmapError> {
+        let downsample = Self::blur_downsample_factor(width, height, filter);
+        if downsample > 1 {
+            return self.blur_texture_downsampled(
+                source_texture,
+                width,
+                height,
+                scratch_a,
+                scratch_b,
+                filter,
+                downsample,
+            );
+        }
+
+        self.blur_texture_passes(source_texture, width, height, scratch_a, scratch_b, filter, 1.0)
+    }
+
+    fn blur_downsample_factor(width: u32, height: u32, filter: &swf::BlurFilter) -> u32 {
+        if width <= 2 || height <= 2 {
+            return 1;
+        }
+
+        let strength = filter.blur_x.to_f32().max(filter.blur_y.to_f32());
+        let mut factor = if strength >= DOWNSAMPLED_BLUR_THRESHOLD * 3.0 {
+            MAX_BLUR_DOWNSAMPLE_FACTOR
+        } else if strength >= DOWNSAMPLED_BLUR_THRESHOLD {
+            2
+        } else {
+            1
+        };
+        let pixels = width as u64 * height as u64;
+        let workload = pixels as f64
+            * strength as f64
+            * filter.num_passes().max(1) as f64;
+        if workload >= BLUR_WORKLOAD_DOWNSAMPLE_4X {
+            factor = factor.max(MAX_BLUR_DOWNSAMPLE_FACTOR);
+        } else if workload >= BLUR_WORKLOAD_DOWNSAMPLE_2X {
+            factor = factor.max(2);
+        }
+        if strength >= LARGE_BLUR_STRENGTH_THRESHOLD {
+            if pixels >= VERY_LARGE_BLUR_PIXEL_THRESHOLD {
+                factor = factor.max(MAX_BLUR_DOWNSAMPLE_FACTOR);
+            } else if pixels >= LARGE_BLUR_PIXEL_THRESHOLD {
+                factor = factor.max(2);
+            }
+        }
+
+        while factor > 1 && (width < factor * 2 || height < factor * 2) {
+            factor /= 2;
+        }
+
+        factor
+    }
+
+    fn blur_texture_downsampled(
+        &mut self,
+        source_texture: glow::Texture,
+        width: u32,
+        height: u32,
+        scratch_a: glow::Texture,
+        _scratch_b: glow::Texture,
+        filter: &swf::BlurFilter,
+        downsample: u32,
+    ) -> Result<glow::Texture, BitmapError> {
+        let small_width = ((width + downsample - 1) / downsample).max(1);
+        let small_height = ((height + downsample - 1) / downsample).max(1);
+        let small_a = self.acquire_scratch_texture(small_width, small_height)?;
+        let small_b = match self.acquire_scratch_texture(small_width, small_height) {
+            Ok(texture) => texture,
+            Err(error) => {
+                self.release_scratch_texture(small_a);
+                return Err(error);
+            }
+        };
+        let small_a_texture = small_a.texture;
+        let small_b_texture = small_b.texture;
+
+        let result = (|| {
+            self.blit_texture_region(
+                source_texture,
+                (width, height),
+                (0, 0),
+                (width, height),
+                small_a_texture,
+                (small_width, small_height),
+                (0, 0),
+            )?;
+
+            let blurred = self.blur_texture_passes(
+                small_a_texture,
+                small_width,
+                small_height,
+                small_b_texture,
+                small_a_texture,
+                filter,
+                downsample as f32,
+            )?;
+
+            self.blit_texture_region(
+                blurred,
+                (small_width, small_height),
+                (0, 0),
+                (small_width, small_height),
+                scratch_a,
+                (width, height),
+                (0, 0),
+            )?;
+
+            Ok(scratch_a)
+        })();
+
+        self.release_scratch_texture(small_a);
+        self.release_scratch_texture(small_b);
+
+        result
+    }
+
+    fn blur_texture_passes(
+        &mut self,
+        source_texture: glow::Texture,
+        width: u32,
+        height: u32,
+        scratch_a: glow::Texture,
+        scratch_b: glow::Texture,
+        filter: &swf::BlurFilter,
+        blur_scale: f32,
+    ) -> Result<glow::Texture, BitmapError> {
         let texture_sampler = self.filter_blur_program.uniform("texture_sampler").cloned();
         let dir_x = self.filter_blur_program.uniform("dir_x").cloned();
         let dir_y = self.filter_blur_program.uniform("dir_y").cloned();
@@ -1716,7 +2105,7 @@ impl GlRenderBackend {
                     } else {
                         filter.blur_y.to_f32()
                     };
-                    let kernel_size = strength.min(255.0);
+                    let kernel_size = (strength / blur_scale).min(255.0);
                     if kernel_size <= 1.0 {
                         continue;
                     }
@@ -2183,16 +2572,7 @@ impl GlRenderBackend {
         height: u32,
         filters: &[Filter],
     ) -> Result<(), BitmapError> {
-        let temp_textures = [
-            self.acquire_scratch_texture(width, height)?,
-            self.acquire_scratch_texture(width, height)?,
-            self.acquire_scratch_texture(width, height)?,
-        ];
-        let temp_handles = [
-            temp_textures[0].texture,
-            temp_textures[1].texture,
-            temp_textures[2].texture,
-        ];
+        let mut temp_textures = Vec::new();
         let mut current = destination_texture;
         let mut result = Ok(());
 
@@ -2202,15 +2582,27 @@ impl GlRenderBackend {
             }
 
             let step_result = match filter {
-                Filter::BlurFilter(filter) => {
+                Filter::BlurFilter(filter) => (|| {
+                    let scratch_count = if current == destination_texture { 2 } else { 3 };
+                    self.ensure_filter_scratch_textures(
+                        &mut temp_textures,
+                        width,
+                        height,
+                        scratch_count,
+                    )?;
+                    let temp_handles: Vec<_> =
+                        temp_textures.iter().map(|texture| texture.texture).collect();
                     let (scratch_a, scratch_b) =
                         Self::pick_two_textures_excluding(&temp_handles, &[current]);
                     self.blur_texture(current, width, height, scratch_a, scratch_b, filter)
                         .map(|next| {
                             current = next;
                         })
-                }
-                Filter::GlowFilter(filter) => {
+                })(),
+                Filter::GlowFilter(filter) => (|| {
+                    self.ensure_filter_scratch_textures(&mut temp_textures, width, height, 3)?;
+                    let temp_handles: Vec<_> =
+                        temp_textures.iter().map(|texture| texture.texture).collect();
                     let (scratch_a, scratch_b) =
                         Self::pick_two_textures_excluding(&temp_handles, &[current]);
                     let output = Self::pick_output_texture(
@@ -2231,8 +2623,11 @@ impl GlRenderBackend {
                     .map(|_| {
                         current = output;
                     })
-                }
-                Filter::DropShadowFilter(filter) => {
+                })(),
+                Filter::DropShadowFilter(filter) => (|| {
+                    self.ensure_filter_scratch_textures(&mut temp_textures, width, height, 3)?;
+                    let temp_handles: Vec<_> =
+                        temp_textures.iter().map(|texture| texture.texture).collect();
                     let (scratch_a, scratch_b) =
                         Self::pick_two_textures_excluding(&temp_handles, &[current]);
                     let output = Self::pick_output_texture(
@@ -2256,16 +2651,22 @@ impl GlRenderBackend {
                     .map(|_| {
                         current = output;
                     })
-                }
-                Filter::ColorMatrixFilter(filter) => {
+                })(),
+                Filter::ColorMatrixFilter(filter) => (|| {
+                    self.ensure_filter_scratch_textures(&mut temp_textures, width, height, 1)?;
+                    let temp_handles: Vec<_> =
+                        temp_textures.iter().map(|texture| texture.texture).collect();
                     let output =
                         Self::pick_output_texture(destination_texture, &temp_handles, &[current]);
                     self.run_color_matrix_filter(current, output, width, height, filter)
                         .map(|_| {
                             current = output;
                         })
-                }
-                Filter::BevelFilter(filter) => {
+                })(),
+                Filter::BevelFilter(filter) => (|| {
+                    self.ensure_filter_scratch_textures(&mut temp_textures, width, height, 3)?;
+                    let temp_handles: Vec<_> =
+                        temp_textures.iter().map(|texture| texture.texture).collect();
                     let (scratch_a, scratch_b) =
                         Self::pick_two_textures_excluding(&temp_handles, &[current]);
                     let output = Self::pick_output_texture(
@@ -2279,8 +2680,11 @@ impl GlRenderBackend {
                     .map(|_| {
                         current = output;
                     })
-                }
-                Filter::DisplacementMapFilter(filter) => {
+                })(),
+                Filter::DisplacementMapFilter(filter) => (|| {
+                    self.ensure_filter_scratch_textures(&mut temp_textures, width, height, 1)?;
+                    let temp_handles: Vec<_> =
+                        temp_textures.iter().map(|texture| texture.texture).collect();
                     let output =
                         Self::pick_output_texture(destination_texture, &temp_handles, &[current]);
                     self.run_displacement_map_filter(current, output, width, height, filter)
@@ -2289,13 +2693,12 @@ impl GlRenderBackend {
                                 current = output;
                             }
                         })
-                }
+                })(),
                 unsupported => {
                     log::warn!("Unsupported cache filter on glow backend: {unsupported:?}");
                     Ok(())
                 }
             };
-
             if let Err(error) = step_result {
                 result = Err(error);
                 break;
@@ -2458,14 +2861,17 @@ impl GlRenderBackend {
                 .gl
                 .create_vertex_array()
                 .map_err(|_| GlError::UnableToCreateVAO)?;
-            self.gl.bind_vertex_array(Some(vao));
+            self.bind_vertex_array(Some(vao));
             Ok(vao)
         }
     }
 
     fn bind_vertex_array(&self, vao: Option<glow::VertexArray>) {
-        unsafe {
-            self.gl.bind_vertex_array(vao);
+        if self.active_vertex_array.get() != vao {
+            unsafe {
+                self.gl.bind_vertex_array(vao);
+            }
+            self.active_vertex_array.set(vao);
         }
     }
 
@@ -2557,7 +2963,22 @@ impl GlRenderBackend {
         }
     }
 
-    fn screen_surface(&self, clear: Color) -> GlSurface {
+    fn commands_use_stencil(commands: &CommandList) -> bool {
+        commands.commands.iter().any(|command| match command {
+            Command::PushMask
+            | Command::ActivateMask
+            | Command::DeactivateMask
+            | Command::PopMask => true,
+            Command::Blend(commands, _) => Self::commands_use_stencil(commands),
+            Command::RenderAlphaMask { maskee_commands, mask_commands } => {
+                Self::commands_use_stencil(maskee_commands)
+                    || Self::commands_use_stencil(mask_commands)
+            }
+            _ => false,
+        })
+    }
+
+    fn screen_surface(&self, clear: Color, use_stencil: bool) -> GlSurface {
         GlSurface {
             target: GlTarget::DefaultFramebuffer,
             width: self.renderbuffer_width.max(1),
@@ -2568,6 +2989,7 @@ impl GlRenderBackend {
                 Self::normalized_rgba(clear)
             }),
             y_flip: true,
+            use_stencil,
         }
     }
 
@@ -2577,6 +2999,7 @@ impl GlRenderBackend {
         width: u32,
         height: u32,
         clear_color: Option<Color>,
+        use_stencil: bool,
     ) -> GlSurface {
         GlSurface {
             target: GlTarget::Texture(texture),
@@ -2584,6 +3007,7 @@ impl GlRenderBackend {
             height: height.max(1) as i32,
             clear_color: clear_color.map(Self::normalized_rgba),
             y_flip: false,
+            use_stencil,
         }
     }
 
@@ -2647,6 +3071,8 @@ impl GlRenderBackend {
         self.mask_state_dirty = true;
         self.mult_color = None;
         self.add_color = None;
+        self.active_gradient = std::ptr::null();
+        self.active_bitmap_draw = std::ptr::null();
         self.blend_modes.clear();
         self.push_blend_mode(RenderBlendMode::Builtin(BlendMode::Normal));
         self.set_stencil_state();
@@ -2658,7 +3084,9 @@ impl GlRenderBackend {
                 self.gl.bind_framebuffer(glow::FRAMEBUFFER, None);
             },
             GlTarget::Texture(texture) => {
-                self.ensure_offscreen_stencil(surface.width, surface.height);
+                if surface.use_stencil {
+                    self.ensure_offscreen_stencil(surface.width, surface.height);
+                }
                 unsafe {
                     self.gl
                         .bind_framebuffer(glow::FRAMEBUFFER, Some(self.offscreen_fbo));
@@ -2673,7 +3101,11 @@ impl GlRenderBackend {
                         glow::FRAMEBUFFER,
                         glow::STENCIL_ATTACHMENT,
                         glow::RENDERBUFFER,
-                        Some(self.offscreen_stencil_rbo),
+                        if surface.use_stencil {
+                            Some(self.offscreen_stencil_rbo)
+                        } else {
+                            None
+                        },
                     );
                 }
 
@@ -2702,8 +3134,10 @@ impl GlRenderBackend {
             unsafe {
                 self.gl.clear_color(clear[0], clear[1], clear[2], clear[3]);
                 self.gl.stencil_mask(0xff);
-                self.gl
-                    .clear(glow::COLOR_BUFFER_BIT | glow::STENCIL_BUFFER_BIT);
+                self.gl.clear(
+                    glow::COLOR_BUFFER_BIT
+                        | if surface.use_stencil { glow::STENCIL_BUFFER_BIT } else { 0 },
+                );
             }
         }
 
@@ -2751,7 +3185,8 @@ impl GlRenderBackend {
     }
 
     fn render_to_screen(&mut self, clear: Color, commands: CommandList) -> Result<(), BitmapError> {
-        self.render_commands_to_surface(self.screen_surface(clear), commands)
+        let use_stencil = Self::commands_use_stencil(&commands);
+        self.render_commands_to_surface(self.screen_surface(clear, use_stencil), commands)
     }
 
     fn render_to_texture(
@@ -2762,8 +3197,9 @@ impl GlRenderBackend {
         clear_color: Option<Color>,
         commands: CommandList,
     ) -> Result<(), BitmapError> {
+        let use_stencil = Self::commands_use_stencil(&commands);
         self.render_commands_to_surface(
-            self.texture_surface(texture, width, height, clear_color),
+            self.texture_surface(texture, width, height, clear_color, use_stencil),
             commands,
         )
     }
@@ -2778,7 +3214,8 @@ impl GlRenderBackend {
         clear_color: Option<Color>,
         commands: CommandList,
     ) -> Result<(), BitmapError> {
-        let surface = self.texture_surface(texture, texture_width, texture_height, clear_color);
+        let use_stencil = Self::commands_use_stencil(&commands);
+        let surface = self.texture_surface(texture, texture_width, texture_height, clear_color, use_stencil);
         let saved_state = self.save_surface_state();
         let result = (|| {
             self.bind_surface_target(surface)?;
@@ -2788,6 +3225,7 @@ impl GlRenderBackend {
                 height: logical_height.max(1) as i32,
                 clear_color: None,
                 y_flip: false,
+                use_stencil,
             });
             self.active_program = std::ptr::null();
             commands.execute(self);
@@ -2824,16 +3262,76 @@ impl GlRenderBackend {
     }
 
     fn ensure_offscreen_stencil(&mut self, width: i32, height: i32) {
+        let width = ((width.max(1) + STENCIL_BUCKET_SIZE - 1) / STENCIL_BUCKET_SIZE)
+            * STENCIL_BUCKET_SIZE;
+        let height = ((height.max(1) + STENCIL_BUCKET_SIZE - 1) / STENCIL_BUCKET_SIZE)
+            * STENCIL_BUCKET_SIZE;
         if self.offscreen_stencil_size == (width, height) {
             return;
         }
 
-        unsafe {
-            self.gl
-                .bind_renderbuffer(glow::RENDERBUFFER, Some(self.offscreen_stencil_rbo));
-            self.gl
-                .renderbuffer_storage(glow::RENDERBUFFER, glow::STENCIL_INDEX8, width, height);
-            self.gl.bind_renderbuffer(glow::RENDERBUFFER, None);
+        if let Some(index) = self
+            .stencil_buffer_pool
+            .iter()
+            .position(|buffer| (buffer.width, buffer.height) == (width, height))
+        {
+            let replacement = self.stencil_buffer_pool.swap_remove(index);
+            if self.offscreen_stencil_size != (0, 0) {
+                self.stencil_buffer_pool.push(StencilBuffer {
+                    renderbuffer: self.offscreen_stencil_rbo,
+                    width: self.offscreen_stencil_size.0,
+                    height: self.offscreen_stencil_size.1,
+                });
+            } else {
+                unsafe {
+                    self.gl.delete_renderbuffer(self.offscreen_stencil_rbo);
+                }
+            }
+            self.offscreen_stencil_rbo = replacement.renderbuffer;
+            self.offscreen_stencil_size = (width, height);
+            return;
+        }
+
+        let new_renderbuffer = unsafe { self.gl.create_renderbuffer().ok() };
+        if let Some(new_renderbuffer) = new_renderbuffer {
+            unsafe {
+                self.gl.bind_renderbuffer(glow::RENDERBUFFER, Some(new_renderbuffer));
+                self.gl.renderbuffer_storage(glow::RENDERBUFFER, glow::STENCIL_INDEX8, width, height);
+                self.gl.bind_renderbuffer(glow::RENDERBUFFER, None);
+            }
+            if self.offscreen_stencil_size != (0, 0) {
+                self.stencil_buffer_pool.push(StencilBuffer {
+                    renderbuffer: self.offscreen_stencil_rbo,
+                    width: self.offscreen_stencil_size.0,
+                    height: self.offscreen_stencil_size.1,
+                });
+            } else {
+                unsafe {
+                    self.gl.delete_renderbuffer(self.offscreen_stencil_rbo);
+                }
+            }
+            self.offscreen_stencil_rbo = new_renderbuffer;
+        } else {
+            unsafe {
+                self.gl.bind_renderbuffer(glow::RENDERBUFFER, Some(self.offscreen_stencil_rbo));
+                self.gl.renderbuffer_storage(glow::RENDERBUFFER, glow::STENCIL_INDEX8, width, height);
+                self.gl.bind_renderbuffer(glow::RENDERBUFFER, None);
+            }
+        }
+
+        while self.stencil_buffer_pool.len() > MAX_STENCIL_POOL_ENTRIES
+            || stencil_buffer_pool_bytes(&self.stencil_buffer_pool) > MAX_STENCIL_POOL_BYTES
+        {
+            let index = self.stencil_buffer_pool
+                .iter()
+                .enumerate()
+                .max_by_key(|(_, buffer)| buffer.width.saturating_mul(buffer.height))
+                .map(|(index, _)| index)
+                .unwrap_or(0);
+            let evicted = self.stencil_buffer_pool.swap_remove(index);
+            unsafe {
+                self.gl.delete_renderbuffer(evicted.renderbuffer);
+            }
         }
 
         self.offscreen_stencil_size = (width, height);
@@ -2866,7 +3364,9 @@ impl GlRenderBackend {
     fn recycle_readback_pbo(&mut self, buffer: glow::Buffer, size_bytes: usize) {
         self.reusable_readback_pbos
             .push(ReadbackPbo { buffer, size_bytes });
-        while self.reusable_readback_pbos.len() > MAX_REUSABLE_PBOS {
+        while self.reusable_readback_pbos.len() > MAX_REUSABLE_PBOS
+            || readback_pbo_pool_bytes(&self.reusable_readback_pbos) > MAX_REUSABLE_PBO_BYTES
+        {
             let idx = self
                 .reusable_readback_pbos
                 .iter()
@@ -2909,7 +3409,17 @@ impl GlRenderBackend {
         bounds: PixelRegion,
     ) -> Result<(u64, u32, Arc<()>), BitmapError> {
         let byte_len = (bounds.width() * bounds.height() * 4) as usize;
+        let pending_bytes: usize = self.pending_readbacks.values().map(|pending| pending.size_bytes).sum();
+        if self.pending_readbacks.len() >= MAX_PENDING_READBACKS
+            || pending_bytes.saturating_add(byte_len) > MAX_PENDING_READBACK_BYTES
+        {
+            return Err(BitmapError::Unimplemented("Too many pending pixel readbacks".into()));
+        }
         let mut readback_pbo = self.acquire_readback_pbo(byte_len)?;
+        if pending_bytes.saturating_add(readback_pbo.size_bytes.max(byte_len)) > MAX_PENDING_READBACK_BYTES {
+            self.recycle_readback_pbo(readback_pbo.buffer, readback_pbo.size_bytes);
+            return Err(BitmapError::Unimplemented("Pending pixel readback memory limit exceeded".into()));
+        }
 
         unsafe {
             self.gl
@@ -2960,7 +3470,6 @@ impl GlRenderBackend {
                 glow::UNSIGNED_BYTE,
                 glow::PixelPackData::BufferOffset(0),
             );
-
             let fence = match self.gl.fence_sync(glow::SYNC_GPU_COMMANDS_COMPLETE, 0) {
                 Ok(fence) => fence,
                 Err(e) => {
@@ -3006,23 +3515,36 @@ impl GlRenderBackend {
         }
     }
 
-    fn resolve_async_readback(&mut self, readback_id: u64) -> Result<(Vec<u8>, u32), BitmapError> {
+    fn resolve_async_readback(
+        &mut self,
+        readback_id: u64,
+        original_width: u32,
+        original_height: u32,
+        with_rgba: RgbaBufRead,
+    ) -> Result<(), BitmapError> {
         let pending = self
             .pending_readbacks
             .remove(&readback_id)
             .ok_or_else(|| BitmapError::Unimplemented("Missing async readback".into()))?;
 
         let byte_len = (pending.width * pending.height * 4) as usize;
-        let result = unsafe {
-            let wait_result =
-                self.gl
-                    .client_wait_sync(pending.fence, glow::SYNC_FLUSH_COMMANDS_BIT, i32::MAX);
-
-            if wait_result == glow::WAIT_FAILED {
-                self.delete_pending_readback(pending);
-                return Err(BitmapError::Unimplemented(
-                    "Async readback wait failed".into(),
-                ));
+        unsafe {
+            loop {
+                let wait_result = self.gl.client_wait_sync(
+                    pending.fence,
+                    glow::SYNC_FLUSH_COMMANDS_BIT,
+                    READBACK_WAIT_SLICE_NS,
+                );
+                if wait_result == glow::ALREADY_SIGNALED || wait_result == glow::CONDITION_SATISFIED {
+                    break;
+                }
+                if wait_result == glow::WAIT_FAILED {
+                    self.delete_pending_readback(pending);
+                    return Err(BitmapError::Unimplemented(
+                        "Async readback wait failed".into(),
+                    ));
+                }
+                std::thread::yield_now();
             }
 
             self.gl
@@ -3042,16 +3564,28 @@ impl GlRenderBackend {
             }
 
             let data = std::slice::from_raw_parts(ptr, byte_len);
-            let owned = data.to_vec();
+            if original_width != 0
+                && original_height != 0
+                && (original_width != pending.width || original_height != pending.height)
+            {
+                let upscaled = resize_readback_rgba(
+                    data,
+                    pending.width,
+                    pending.height,
+                    original_width,
+                    original_height,
+                );
+                with_rgba(&upscaled, original_width * 4);
+            } else {
+                with_rgba(data, pending.width * 4);
+            }
             self.gl.unmap_buffer(glow::PIXEL_PACK_BUFFER);
             self.gl.bind_buffer(glow::PIXEL_PACK_BUFFER, None);
             self.gl.delete_sync(pending.fence);
-            (owned, pending.width * 4)
-        };
+        }
 
         self.recycle_readback_pbo(pending.pbo, pending.size_bytes);
-
-        Ok(result)
+        Ok(())
     }
 
     /// Read pixels from a texture region by attaching it to the offscreen FBO.
@@ -3177,10 +3711,23 @@ impl Drop for GlRenderBackend {
                 self.gl.delete_buffer(pbo.buffer);
             }
         }
+        for pbo in std::mem::take(&mut self.upload_pbos) {
+            unsafe {
+                if let Some(fence) = pbo.fence {
+                    self.gl.delete_sync(fence);
+                }
+                self.gl.delete_buffer(pbo.buffer);
+            }
+        }
 
         for scratch in std::mem::take(&mut self.scratch_texture_pool) {
             unsafe {
                 self.gl.delete_texture(scratch.texture);
+            }
+        }
+        for stencil in std::mem::take(&mut self.stencil_buffer_pool) {
+            unsafe {
+                self.gl.delete_renderbuffer(stencil.renderbuffer);
             }
         }
 
@@ -3241,32 +3788,125 @@ fn srgb_to_linear(color: &mut [f32; 4]) {
     }
 }
 
-fn resize_rgba(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Vec<u8> {
-    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
-        return Vec::new();
+fn rgba_texture_bytes(width: u32, height: u32) -> usize {
+    width as usize * height as usize * 4
+}
+
+fn scratch_texture_pool_bytes(pool: &[ScratchTexture]) -> usize {
+    pool.iter()
+        .map(|texture| rgba_texture_bytes(texture.width, texture.height))
+        .sum()
+}
+
+fn readback_pbo_pool_bytes(pool: &[ReadbackPbo]) -> usize {
+    pool.iter().map(|pbo| pbo.size_bytes).sum()
+}
+
+fn stencil_buffer_pool_bytes(pool: &[StencilBuffer]) -> usize {
+    pool.iter()
+        .map(|buffer| buffer.width.max(0) as usize * buffer.height.max(0) as usize)
+        .sum()
+}
+
+fn yuv_to_rgb(y: u8, cb: u8, cr: u8) -> [u8; 3] {
+    let y = y as i32 - 16;
+    let cb = cb as i32 - 128;
+    let cr = cr as i32 - 128;
+    let gray = y * 76309;
+    let r = (gray + cr * 104597 + 32768) >> 16;
+    let g = (gray + cr * -53279 + cb * -25675 + 32768) >> 16;
+    let b = (gray + cb * 132201 + 32768) >> 16;
+    [r.clamp(0, 255) as u8, g.clamp(0, 255) as u8, b.clamp(0, 255) as u8]
+}
+
+fn resize_readback_rgba(src: &[u8], src_width: u32, src_height: u32, dst_width: u32, dst_height: u32) -> Vec<u8> {
+    let mut dst = vec![0; rgba_texture_bytes(dst_width, dst_height)];
+    if src_width == 0 || src_height == 0 || dst_width == 0 || dst_height == 0 {
+        return dst;
     }
-    if src_w == dst_w && src_h == dst_h {
-        return src.to_vec();
-    }
-
-    let scale_x = src_w as f32 / dst_w as f32;
-    let scale_y = src_h as f32 / dst_h as f32;
-    let mut dst = vec![0u8; (dst_w * dst_h * 4) as usize];
-
-    for y in 0..dst_h {
-        let src_y = ((y as f32 * scale_y) as u32).min(src_h - 1);
-        let src_row_start = src_y as usize * src_w as usize * 4;
-
-        for x in 0..dst_w {
-            let src_x = ((x as f32 * scale_x) as u32).min(src_w - 1);
-            let src_idx = src_row_start + src_x as usize * 4;
-            let dst_idx = (y * dst_w + x) as usize * 4;
-
-            dst[dst_idx..dst_idx + 4].copy_from_slice(&src[src_idx..src_idx + 4]);
+    for y in 0..dst_height {
+        let src_y = ((y as u64 * src_height as u64) / dst_height as u64).min(src_height as u64 - 1) as u32;
+        for x in 0..dst_width {
+            let src_x = ((x as u64 * src_width as u64) / dst_width as u64).min(src_width as u64 - 1) as u32;
+            let src_index = (src_y as usize * src_width as usize + src_x as usize) * 4;
+            let dst_index = (y as usize * dst_width as usize + x as usize) * 4;
+            dst[dst_index..dst_index + 4].copy_from_slice(&src[src_index..src_index + 4]);
         }
     }
-
     dst
+}
+
+#[cfg(test)]
+fn write_bitmap_rgba_region(
+    dst: &mut Vec<u8>,
+    bitmap: &Bitmap<'_>,
+    dst_width: u32,
+    dst_height: u32,
+    region: PixelRegion,
+) {
+    let byte_len = rgba_texture_bytes(region.width(), region.height());
+    dst.clear();
+    dst.resize(byte_len, 0);
+    write_bitmap_rgba_region_to_slice(dst, bitmap, dst_width, dst_height, region);
+}
+
+fn write_bitmap_rgba_region_to_slice(
+    dst: &mut [u8],
+    bitmap: &Bitmap<'_>,
+    dst_width: u32,
+    dst_height: u32,
+    region: PixelRegion,
+) {
+    let byte_len = rgba_texture_bytes(region.width(), region.height());
+    debug_assert_eq!(dst.len(), byte_len);
+    if byte_len == 0 || bitmap.width() == 0 || bitmap.height() == 0 {
+        return;
+    }
+
+    let src = bitmap.data();
+    let src_width = bitmap.width();
+    let src_height = bitmap.height();
+    let luma_len = src_width as usize * src_height as usize;
+    let chroma_width = src_width.div_ceil(2);
+    let chroma_len = chroma_width as usize * src_height.div_ceil(2) as usize;
+
+    for y in region.y_min..region.y_max {
+        let src_y = ((y as u64 * src_height as u64) / dst_height as u64).min(src_height as u64 - 1) as u32;
+        for x in region.x_min..region.x_max {
+            let src_x = ((x as u64 * src_width as u64) / dst_width as u64).min(src_width as u64 - 1) as u32;
+            let src_pixel = src_y as usize * src_width as usize + src_x as usize;
+            let dst_pixel = ((y - region.y_min) as usize * region.width() as usize
+                + (x - region.x_min) as usize) * 4;
+            match bitmap.format() {
+                BitmapFormat::Rgba => {
+                    dst[dst_pixel..dst_pixel + 4]
+                        .copy_from_slice(&src[src_pixel * 4..src_pixel * 4 + 4]);
+                }
+                BitmapFormat::Rgb => {
+                    dst[dst_pixel..dst_pixel + 3]
+                        .copy_from_slice(&src[src_pixel * 3..src_pixel * 3 + 3]);
+                    dst[dst_pixel + 3] = 255;
+                }
+                BitmapFormat::Yuv420p | BitmapFormat::Yuva420p => {
+                    let chroma_pixel = (src_y / 2) as usize * chroma_width as usize + (src_x / 2) as usize;
+                    let rgb = yuv_to_rgb(
+                        src[src_pixel],
+                        src[luma_len + chroma_pixel],
+                        src[luma_len + chroma_len + chroma_pixel],
+                    );
+                    let alpha = if bitmap.format() == BitmapFormat::Yuva420p {
+                        src[luma_len + chroma_len * 2 + src_pixel]
+                    } else {
+                        255
+                    };
+                    dst[dst_pixel] = rgb[0].min(alpha);
+                    dst[dst_pixel + 1] = rgb[1].min(alpha);
+                    dst[dst_pixel + 2] = rgb[2].min(alpha);
+                    dst[dst_pixel + 3] = alpha;
+                }
+            }
+        }
+    }
 }
 
 fn scaled_region(
@@ -3314,35 +3954,6 @@ fn scaled_point_i32(point: (i32, i32), src_w: u32, src_h: u32, dst_w: u32, dst_h
         scale(point.0, src_w, dst_w),
         scale(point.1, src_h, dst_h),
     )
-}
-
-fn resize_rgba_region(
-    src: &[u8],
-    src_w: u32,
-    src_h: u32,
-    dst_w: u32,
-    dst_h: u32,
-    dst_region: PixelRegion,
-) -> Vec<u8> {
-    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
-        return Vec::new();
-    }
-
-    let mut dst = vec![0u8; (dst_region.width() * dst_region.height() * 4) as usize];
-    for y in dst_region.y_min..dst_region.y_max {
-        let src_y = ((y as u64 * src_h as u64) / dst_h as u64).min(src_h as u64 - 1) as u32;
-        let src_row_start = src_y as usize * src_w as usize * 4;
-        let dst_row_start = (y - dst_region.y_min) as usize * dst_region.width() as usize * 4;
-
-        for x in dst_region.x_min..dst_region.x_max {
-            let src_x = ((x as u64 * src_w as u64) / dst_w as u64).min(src_w as u64 - 1) as u32;
-            let src_idx = src_row_start + src_x as usize * 4;
-            let dst_idx = dst_row_start + (x - dst_region.x_min) as usize * 4;
-            dst[dst_idx..dst_idx + 4].copy_from_slice(&src[src_idx..src_idx + 4]);
-        }
-    }
-
-    dst
 }
 
 impl RenderBackend for GlRenderBackend {
@@ -3453,6 +4064,7 @@ impl RenderBackend for GlRenderBackend {
         self.collect_orphaned_readbacks();
         self.collect_released_resources();
 
+        let original_dest_point = dest_point;
         let source_entry = as_registry_data(&source);
         let destination_entry = as_registry_data(&destination);
         let source_dimensions = (source_entry.width.get(), source_entry.height.get());
@@ -3469,11 +4081,24 @@ impl RenderBackend for GlRenderBackend {
             destination_entry.original_height.get(),
         );
 
-        let mut source_region =
+        let mut logical_source_region =
             PixelRegion::for_region(source_point.0, source_point.1, source_size.0, source_size.1);
-        source_region.clamp(source_logical_dimensions.0, source_logical_dimensions.1);
+        logical_source_region.clamp(source_logical_dimensions.0, source_logical_dimensions.1);
+        let mut logical_dirty_source_region =
+            PixelRegion::for_whole_size(source_logical_dimensions.0, source_logical_dimensions.1);
+        let mut logical_dest_region =
+            PixelRegion::for_whole_size(destination_logical_dimensions.0, destination_logical_dimensions.1);
+        logical_dest_region.clamp_with_intersection(
+            original_dest_point,
+            (source_point.0 as i32, source_point.1 as i32),
+            (source_size.0 as i32, source_size.1 as i32),
+            &mut logical_dirty_source_region,
+        );
+        if logical_dest_region.width() == 0 || logical_dest_region.height() == 0 {
+            return None;
+        }
         let source_region = scaled_region(
-            source_region,
+            logical_source_region,
             source_logical_dimensions.0,
             source_logical_dimensions.1,
             source_dimensions.0,
@@ -3548,16 +4173,23 @@ impl RenderBackend for GlRenderBackend {
             return None;
         }
 
-        let whole_destination =
-            PixelRegion::for_whole_size(destination_dimensions.0, destination_dimensions.1);
-        let orig_dest_width = destination_entry.original_width.get();
-        let orig_dest_height = destination_entry.original_height.get();
-        match self.enqueue_async_readback(destination_entry.texture, whole_destination) {
+        let mut readback_region = scaled_region(
+            logical_dest_region,
+            destination_logical_dimensions.0,
+            destination_logical_dimensions.1,
+            destination_dimensions.0,
+            destination_dimensions.1,
+        );
+        readback_region.clamp(destination_dimensions.0, destination_dimensions.1);
+        if readback_region.width() == 0 || readback_region.height() == 0 {
+            return None;
+        }
+        match self.enqueue_async_readback(destination_entry.texture, readback_region) {
             Ok((readback_id, width, token)) => Some(Box::new(GlSyncHandle {
                 readback_id: Some(readback_id),
                 width,
-                original_width: orig_dest_width,
-                original_height: orig_dest_height,
+                original_width: logical_dest_region.width(),
+                original_height: logical_dest_region.height(),
                 _token: Some(token),
                 fallback_pixel_data: None,
             })),
@@ -3565,12 +4197,12 @@ impl RenderBackend for GlRenderBackend {
                 log::warn!(
                     "Falling back to synchronous readback after filter application: {error}"
                 );
-                let pixel_data = self.read_texture_pixels(&destination, whole_destination);
+                let pixel_data = self.read_texture_pixels(&destination, readback_region);
                 Some(Box::new(GlSyncHandle {
                     readback_id: None,
-                    width: destination_dimensions.0,
-                    original_width: orig_dest_width,
-                    original_height: orig_dest_height,
+                    width: readback_region.width(),
+                    original_width: logical_dest_region.width(),
+                    original_height: logical_dest_region.height(),
                     _token: None,
                     fallback_pixel_data: Some(pixel_data),
                 }))
@@ -3640,7 +4272,6 @@ impl RenderBackend for GlRenderBackend {
             let cache_height = cache.height.get();
             let cache_orig_w = cache.original_width.get();
             let cache_orig_h = cache.original_height.get();
-
             let render_result = if cache_orig_w != cache_width || cache_orig_h != cache_height {
                 self.render_to_texture_scaled(
                     cache_texture,
@@ -3660,48 +4291,36 @@ impl RenderBackend for GlRenderBackend {
                     entry.commands,
                 )
             };
-
             if let Err(error) = render_result {
                 log::warn!("Failed to render cache entry on glow backend: {error}");
                 continue;
             }
             if !entry.filters.is_empty() {
-                if let Err(error) = self.apply_cache_entry_filters(
+                let filter_result = self.apply_cache_entry_filters(
                     cache_texture,
                     cache_width,
                     cache_height,
                     &entry.filters,
-                ) {
+                );
+                if let Err(error) = filter_result {
                     log::warn!("Failed to apply cache-entry filters on glow backend: {error}");
                 }
             }
         }
 
-        if let Err(error) = self.render_to_screen(clear, commands) {
+        let screen_result = self.render_to_screen(clear, commands);
+        if let Err(error) = screen_result {
             log::warn!("Failed to render frame on glow backend: {error}");
         }
     }
 
     fn register_bitmap(&mut self, bitmap: Bitmap<'_>) -> Result<BitmapHandle, BitmapError> {
         self.collect_released_resources();
-        let bitmap = match bitmap.format() {
-            BitmapFormat::Rgb
-            | BitmapFormat::Yuv420p
-            | BitmapFormat::Rgba
-            | BitmapFormat::Yuva420p => bitmap.to_rgba(),
-        };
-        let format = glow::RGBA;
-
         let scale = self.texture_scale();
         let orig_w = bitmap.width();
         let orig_h = bitmap.height();
         let tex_width = (orig_w as f32 * scale).max(1.0) as u32;
         let tex_height = (orig_h as f32 * scale).max(1.0) as u32;
-        let pixel_data = if scale < 1.0 {
-            resize_rgba(bitmap.data(), orig_w, orig_h, tex_width, tex_height)
-        } else {
-            bitmap.data().to_vec()
-        };
 
         self.ensure_texture_size_supported(tex_width, tex_height)?;
 
@@ -3711,19 +4330,18 @@ impl RenderBackend for GlRenderBackend {
                 .map_err(|_| BitmapError::Unimplemented("Unable to create texture".into()))?
         };
         self.bind_texture_2d(texture);
-        unsafe {
-            self.gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
-            self.gl.tex_image_2d(
-                glow::TEXTURE_2D,
-                0,
-                glow::RGBA8 as i32,
-                tex_width as i32,
-                tex_height as i32,
-                0,
-                format,
-                glow::UNSIGNED_BYTE,
-                Some(&pixel_data),
-            );
+        if let Err(error) = self.upload_bitmap_region(
+            &bitmap,
+            tex_width,
+            tex_height,
+            PixelRegion::for_whole_size(tex_width, tex_height),
+            true,
+        ) {
+            unsafe {
+                self.gl.delete_texture(texture);
+            }
+            self.active_texture_2d.set(None);
+            return Err(error);
         }
 
         let entry = Arc::new(RegistryData::new(
@@ -3754,139 +4372,37 @@ impl RenderBackend for GlRenderBackend {
     ) -> Result<(), BitmapError> {
         let entry = as_registry_data(handle);
         self.bind_texture_2d(entry.texture);
-
-        let bitmap = match bitmap.format() {
-            BitmapFormat::Rgb
-            | BitmapFormat::Yuv420p
-            | BitmapFormat::Rgba
-            | BitmapFormat::Yuva420p => bitmap.to_rgba(),
-        };
-        let format = glow::RGBA;
-
         let scale = self.texture_scale();
         let orig_w = bitmap.width();
         let orig_h = bitmap.height();
         let tex_width = (orig_w as f32 * scale).max(1.0) as u32;
         let tex_height = (orig_h as f32 * scale).max(1.0) as u32;
+        self.ensure_texture_size_supported(tex_width, tex_height)?;
 
-        if scale < 1.0 {
-            self.ensure_texture_size_supported(tex_width, tex_height)?;
-
-            if tex_width != entry.width.get()
-                || tex_height != entry.height.get()
-                || orig_w != entry.original_width.get()
-                || orig_h != entry.original_height.get()
-            {
-                let pixel_data = resize_rgba(bitmap.data(), orig_w, orig_h, tex_width, tex_height);
-                unsafe {
-                    self.gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
-                    self.gl.tex_image_2d(
-                        glow::TEXTURE_2D,
-                        0,
-                        glow::RGBA8 as i32,
-                        tex_width as i32,
-                        tex_height as i32,
-                        0,
-                        format,
-                        glow::UNSIGNED_BYTE,
-                        Some(&pixel_data),
-                    );
-                }
-                entry.width.set(tex_width);
-                entry.height.set(tex_height);
-                entry.original_width.set(orig_w);
-                entry.original_height.set(orig_h);
-                return Ok(());
-            }
-
-            let mut upload_region = region;
-            upload_region.clamp(orig_w, orig_h);
-            if upload_region.width() == 0 || upload_region.height() == 0 {
-                return Ok(());
-            }
-
-            let upload_region = scaled_region(upload_region, orig_w, orig_h, tex_width, tex_height);
-            if upload_region.width() == 0 || upload_region.height() == 0 {
-                return Ok(());
-            }
-
-            let pixel_data = resize_rgba_region(
-                bitmap.data(),
-                orig_w,
-                orig_h,
-                tex_width,
-                tex_height,
-                upload_region,
-            );
-            unsafe {
-                self.gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
-                self.gl.tex_sub_image_2d(
-                    glow::TEXTURE_2D,
-                    0,
-                    upload_region.x_min as i32,
-                    upload_region.y_min as i32,
-                    upload_region.width() as i32,
-                    upload_region.height() as i32,
-                    format,
-                    glow::UNSIGNED_BYTE,
-                    glow::PixelUnpackData::Slice(&pixel_data),
-                );
-            }
-            return Ok(());
-        }
-
-        self.ensure_texture_size_supported(bitmap.width(), bitmap.height())?;
-
-        if bitmap.width() != entry.width.get() || bitmap.height() != entry.height.get() {
-            unsafe {
-                self.gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
-                self.gl.tex_image_2d(
-                    glow::TEXTURE_2D,
-                    0,
-                    glow::RGBA8 as i32,
-                    bitmap.width() as i32,
-                    bitmap.height() as i32,
-                    0,
-                    format,
-                    glow::UNSIGNED_BYTE,
-                    Some(bitmap.data()),
-                );
-            }
-            entry.width.set(bitmap.width());
-            entry.height.set(bitmap.height());
-            return Ok(());
-        }
-
-        let mut upload_region = region;
-        upload_region.clamp(bitmap.width(), bitmap.height());
+        let physical_size_changed = tex_width != entry.width.get() || tex_height != entry.height.get();
+        let logical_size_changed = orig_w != entry.original_width.get() || orig_h != entry.original_height.get();
+        let upload_region = if physical_size_changed || logical_size_changed {
+            PixelRegion::for_whole_size(tex_width, tex_height)
+        } else {
+            let mut logical_region = region;
+            logical_region.clamp(orig_w, orig_h);
+            scaled_region(logical_region, orig_w, orig_h, tex_width, tex_height)
+        };
         if upload_region.width() == 0 || upload_region.height() == 0 {
             return Ok(());
         }
 
-        unsafe {
-            self.gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
-            self.gl
-                .pixel_store_i32(glow::UNPACK_ROW_LENGTH, bitmap.width() as i32);
-            self.gl
-                .pixel_store_i32(glow::UNPACK_SKIP_PIXELS, upload_region.x_min as i32);
-            self.gl
-                .pixel_store_i32(glow::UNPACK_SKIP_ROWS, upload_region.y_min as i32);
-            self.gl.tex_sub_image_2d(
-                glow::TEXTURE_2D,
-                0,
-                upload_region.x_min as i32,
-                upload_region.y_min as i32,
-                upload_region.width() as i32,
-                upload_region.height() as i32,
-                format,
-                glow::UNSIGNED_BYTE,
-                glow::PixelUnpackData::Slice(bitmap.data()),
-            );
-            self.gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, 0);
-            self.gl.pixel_store_i32(glow::UNPACK_SKIP_PIXELS, 0);
-            self.gl.pixel_store_i32(glow::UNPACK_SKIP_ROWS, 0);
-        }
-
+        self.upload_bitmap_region(
+            &bitmap,
+            tex_width,
+            tex_height,
+            upload_region,
+            physical_size_changed,
+        )?;
+        entry.width.set(tex_width);
+        entry.height.set(tex_height);
+        entry.original_width.set(orig_w);
+        entry.original_height.set(orig_h);
         Ok(())
     }
 
@@ -3899,10 +4415,7 @@ impl RenderBackend for GlRenderBackend {
 
     fn debug_info(&self) -> Cow<'static, str> {
         let quality = self.quality.to_string();
-        let msaa = self.msaa_sample_count;
-        Cow::Owned(format!(
-            "Renderer: OpenGL ES (Glow) | Quality: {quality} | MSAA: {msaa}x"
-        ))
+        Cow::Owned(format!("Renderer: OpenGL ES (Glow) | Quality: {quality}"))
     }
 
     fn name(&self) -> &'static str {
@@ -3913,7 +4426,6 @@ impl RenderBackend for GlRenderBackend {
         //println!("set_quality:{}", quality);
         if self.force_quality == StageQuality::default() {
             self.quality = quality;
-            self.msaa_sample_count = quality.sample_count();
         }
     }
 
@@ -3935,12 +4447,17 @@ impl RenderBackend for GlRenderBackend {
             .downcast::<GlSyncHandle>()
             .map_err(|_| BitmapError::Unimplemented("Invalid sync handle type".into()))?;
 
-        let (pixel_data, raw_width) = if let Some(readback_id) = handle.readback_id {
-            self.resolve_async_readback(readback_id)?
-        } else {
-            let data = handle.fallback_pixel_data.unwrap_or_default();
-            (data, handle.width * 4)
-        };
+        if let Some(readback_id) = handle.readback_id {
+            return self.resolve_async_readback(
+                readback_id,
+                handle.original_width,
+                handle.original_height,
+                with_rgba,
+            );
+        }
+
+        let pixel_data = handle.fallback_pixel_data.unwrap_or_default();
+        let raw_width = handle.width * 4;
 
         if pixel_data.is_empty() {
             return Ok(());
@@ -3957,7 +4474,7 @@ impl RenderBackend for GlRenderBackend {
             && handle.original_height != 0
             && (handle.original_width != scaled_w || handle.original_height != scaled_h)
         {
-            let upscaled = resize_rgba(
+            let upscaled = resize_readback_rgba(
                 &pixel_data,
                 scaled_w,
                 scaled_h,
@@ -4100,9 +4617,9 @@ impl CommandHandler for GlRenderBackend {
         }
 
         program.uniform_matrix3fv(&self.gl, ShaderUniform::TextureMatrix, bitmap_matrix);
+        self.active_bitmap_draw = std::ptr::null();
 
         self.bind_texture_2d(entry.texture);
-        program.uniform1i(&self.gl, ShaderUniform::BitmapTexture, 0);
 
         let filter = if smoothing && self.quality != StageQuality::Low {
             glow::LINEAR as i32
@@ -4135,6 +4652,7 @@ impl CommandHandler for GlRenderBackend {
         self.set_stencil_state();
 
         let mesh = as_mesh(&shape);
+        let mut initialized_programs = [false; 3];
         for draw in &mesh.draws {
             let num_indices = if self.mask_state != MaskState::DrawMaskStencil
                 && self.mask_state != MaskState::ClearMaskStencil
@@ -4149,10 +4667,10 @@ impl CommandHandler for GlRenderBackend {
 
             self.bind_vertex_array(Some(draw.vao));
 
-            let program = match &draw.draw_type {
-                DrawType::Color => &self.color_program,
-                DrawType::Gradient(_) => &self.gradient_program,
-                DrawType::Bitmap(_) => &self.bitmap_program,
+            let (program, program_index) = match &draw.draw_type {
+                DrawType::Color => (&self.color_program, 0),
+                DrawType::Gradient(_) => (&self.gradient_program, 1),
+                DrawType::Bitmap(_) => (&self.bitmap_program, 2),
             };
 
             if !std::ptr::eq(program, self.active_program) {
@@ -4161,54 +4679,53 @@ impl CommandHandler for GlRenderBackend {
                 }
                 self.active_program = program as *const ShaderProgram;
                 program.uniform_matrix4fv(&self.gl, ShaderUniform::ViewMatrix, &self.view_matrix);
-                self.mult_color = None;
-                self.add_color = None;
             }
 
-            program.uniform_matrix4fv(&self.gl, ShaderUniform::WorldMatrix, &world_matrix);
-            if Some(mult_color) != self.mult_color {
+            if !initialized_programs[program_index] {
+                program.uniform_matrix4fv(&self.gl, ShaderUniform::WorldMatrix, &world_matrix);
                 program.uniform4fv(&self.gl, ShaderUniform::MultColor, &mult_color);
-                self.mult_color = Some(mult_color);
-            }
-            if Some(add_color) != self.add_color {
                 program.uniform4fv(&self.gl, ShaderUniform::AddColor, &add_color);
-                self.add_color = Some(add_color);
+                initialized_programs[program_index] = true;
             }
 
             match &draw.draw_type {
                 DrawType::Color => (),
                 DrawType::Gradient(gradient) => {
-                    program.uniform_matrix3fv(
-                        &self.gl,
-                        ShaderUniform::TextureMatrix,
-                        &gradient.matrix,
-                    );
-                    program.uniform1i(
-                        &self.gl,
-                        ShaderUniform::GradientType,
-                        gradient.gradient_type,
-                    );
-                    program.uniform1fv(&self.gl, ShaderUniform::GradientRatios, &gradient.ratios);
-                    program.uniform4fv(
-                        &self.gl,
-                        ShaderUniform::GradientColors,
-                        bytemuck::cast_slice(&gradient.colors),
-                    );
-                    program.uniform1i(
-                        &self.gl,
-                        ShaderUniform::GradientRepeatMode,
-                        gradient.repeat_mode,
-                    );
-                    program.uniform1f(
-                        &self.gl,
-                        ShaderUniform::GradientFocalPoint,
-                        gradient.focal_point,
-                    );
-                    program.uniform1i(
-                        &self.gl,
-                        ShaderUniform::GradientInterpolation,
-                        (gradient.interpolation == GradientInterpolation::LinearRgb) as i32,
-                    );
+                    let gradient_ptr = gradient.as_ref() as *const Gradient;
+                    if self.active_gradient != gradient_ptr {
+                        program.uniform_matrix3fv(
+                            &self.gl,
+                            ShaderUniform::TextureMatrix,
+                            &gradient.matrix,
+                        );
+                        program.uniform1i(
+                            &self.gl,
+                            ShaderUniform::GradientType,
+                            gradient.gradient_type,
+                        );
+                        program.uniform1fv(&self.gl, ShaderUniform::GradientRatios, &gradient.ratios);
+                        program.uniform4fv(
+                            &self.gl,
+                            ShaderUniform::GradientColors,
+                            bytemuck::cast_slice(&gradient.colors),
+                        );
+                        program.uniform1i(
+                            &self.gl,
+                            ShaderUniform::GradientRepeatMode,
+                            gradient.repeat_mode,
+                        );
+                        program.uniform1f(
+                            &self.gl,
+                            ShaderUniform::GradientFocalPoint,
+                            gradient.focal_point,
+                        );
+                        program.uniform1i(
+                            &self.gl,
+                            ShaderUniform::GradientInterpolation,
+                            (gradient.interpolation == GradientInterpolation::LinearRgb) as i32,
+                        );
+                        self.active_gradient = gradient_ptr;
+                    }
                 }
                 DrawType::Bitmap(bitmap) => {
                     let entry = match &bitmap.handle {
@@ -4219,14 +4736,17 @@ impl CommandHandler for GlRenderBackend {
                         }
                     };
 
-                    program.uniform_matrix3fv(
-                        &self.gl,
-                        ShaderUniform::TextureMatrix,
-                        &bitmap.matrix,
-                    );
+                    let bitmap_ptr = bitmap as *const BitmapDraw;
+                    if self.active_bitmap_draw != bitmap_ptr {
+                        program.uniform_matrix3fv(
+                            &self.gl,
+                            ShaderUniform::TextureMatrix,
+                            &bitmap.matrix,
+                        );
+                        self.active_bitmap_draw = bitmap_ptr;
+                    }
 
                     self.bind_texture_2d(entry.texture);
-                    program.uniform1i(&self.gl, ShaderUniform::BitmapTexture, 0);
 
                     let filter = if bitmap.is_smoothed {
                         glow::LINEAR as i32
@@ -4247,6 +4767,8 @@ impl CommandHandler for GlRenderBackend {
                     .draw_elements(glow::TRIANGLES, num_indices, glow::UNSIGNED_INT, 0);
             }
         }
+        self.mult_color = Some(mult_color);
+        self.add_color = Some(add_color);
     }
 
     fn render_stage3d(&mut self, _bitmap: BitmapHandle, _transform: Transform) {
@@ -4309,5 +4831,56 @@ impl CommandHandler for GlRenderBackend {
 
     fn render_alpha_mask(&mut self, maskee_commands: CommandList, _mask_commands: CommandList) {
         maskee_commands.execute(self);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bitmap_conversion_matches_render_bitmap_conversion() {
+        let width = 3;
+        let height = 3;
+        let luma = vec![16, 32, 64, 96, 128, 160, 192, 224, 235];
+        let chroma = vec![128, 96, 160, 128];
+        for format in [BitmapFormat::Yuv420p, BitmapFormat::Yuva420p] {
+            let mut data = luma.clone();
+            data.extend_from_slice(&chroma);
+            data.extend_from_slice(&chroma);
+            if format == BitmapFormat::Yuva420p {
+                data.extend_from_slice(&[255, 224, 192, 160, 128, 96, 64, 32, 0]);
+            }
+            let bitmap = Bitmap::new(width, height, format, data);
+            let expected = bitmap.clone().to_rgba().data().to_vec();
+            let mut actual = Vec::new();
+            write_bitmap_rgba_region(
+                &mut actual,
+                &bitmap,
+                width,
+                height,
+                PixelRegion::for_whole_size(width, height),
+            );
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
+    fn bitmap_conversion_writes_only_scaled_region() {
+        let bitmap = Bitmap::new(
+            2,
+            2,
+            BitmapFormat::Rgb,
+            vec![255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255],
+        );
+        let mut actual = Vec::new();
+        write_bitmap_rgba_region(
+            &mut actual,
+            &bitmap,
+            4,
+            4,
+            PixelRegion::for_region(2, 0, 2, 2),
+        );
+        assert_eq!(actual, vec![0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255]);
     }
 }
