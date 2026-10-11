@@ -382,7 +382,7 @@ fn lighten_snapshots_default_framebuffer_with_screen_orientation() {
 
 #[test]
 #[ignore = "requires surfaceless EGL/GLES3"]
-fn lighten_handles_transformed_bitmap_color_and_gradient_shapes() {
+fn destination_blends_handle_transformed_bitmap_color_and_gradient_shapes() {
     use ruffle_render::bitmap::BitmapSize;
     use ruffle_render::shape_utils::{DrawCommand, DrawPath, FillRule};
     struct ImageSource(BitmapHandle);
@@ -434,67 +434,73 @@ fn lighten_handles_transformed_bitmap_color_and_gradient_shapes() {
             ],
         }),
     ];
-    for style in &styles {
-        let point = |x: f64, y: f64| swf::Point {
-            x: Twips::from_pixels(x),
-            y: Twips::from_pixels(y),
-        };
-        let rect = swf::Rectangle {
-            x_min: Twips::ZERO,
-            y_min: Twips::ZERO,
-            x_max: Twips::from_pixels(2.0),
-            y_max: Twips::from_pixels(2.0),
-        };
-        let shape = b.register_shape(
-            DistilledShape {
-                paths: vec![DrawPath::Fill {
-                    style,
-                    commands: vec![
-                        DrawCommand::MoveTo(point(0.0, 0.0)),
-                        DrawCommand::LineTo(point(2.0, 0.0)),
-                        DrawCommand::LineTo(point(2.0, 2.0)),
-                        DrawCommand::LineTo(point(0.0, 2.0)),
-                        DrawCommand::LineTo(point(0.0, 0.0)),
-                    ],
-                    winding_rule: FillRule::EvenOdd,
-                }],
-                shape_bounds: rect,
-                edge_bounds: rect,
-                id: 1,
-            },
-            &source,
-        );
-        let target = bitmap(b, [40, 80, 120, 255]);
-        let mut effect = CommandList::new();
-        effect.render_shape(
-            shape,
-            Transform {
-                matrix: Matrix {
-                    a: 0.0,
-                    b: 1.0,
-                    c: -1.0,
-                    d: 0.0,
-                    tx: Twips::from_pixels(3.0),
-                    ty: Twips::from_pixels(1.0),
-                },
-                ..Default::default()
-            },
-        );
-        let mut commands = CommandList::new();
-        commands.blend(effect, RenderBlendMode::Builtin(BlendMode::Lighten));
-        // This switches from the shape shader to bitmap drawing after Lighten.
-        commands.commands.extend(effect_bitmap_black(b).commands);
-        let actual = pixels(b, target, commands);
-        for (i, pixel) in actual.chunks_exact(4).enumerate() {
-            let (x, y) = (i % 4, i / 4);
-            let expected = if x == 0 {
-                [0.0, 0.0, 0.0, 255.0]
-            } else if (1..3).contains(&x) && (1..3).contains(&y) {
-                reference_lighten([40, 80, 120, 255], [128, 128, 128, 128])
-            } else {
-                [40.0, 80.0, 120.0, 255.0]
+    for mode in [BlendMode::Lighten, BlendMode::Overlay] {
+        for style in &styles {
+            let point = |x: f64, y: f64| swf::Point {
+                x: Twips::from_pixels(x),
+                y: Twips::from_pixels(y),
             };
-            assert_pixel(pixel, expected);
+            let rect = swf::Rectangle {
+                x_min: Twips::ZERO,
+                y_min: Twips::ZERO,
+                x_max: Twips::from_pixels(2.0),
+                y_max: Twips::from_pixels(2.0),
+            };
+            let shape = b.register_shape(
+                DistilledShape {
+                    paths: vec![DrawPath::Fill {
+                        style,
+                        commands: vec![
+                            DrawCommand::MoveTo(point(0.0, 0.0)),
+                            DrawCommand::LineTo(point(2.0, 0.0)),
+                            DrawCommand::LineTo(point(2.0, 2.0)),
+                            DrawCommand::LineTo(point(0.0, 2.0)),
+                            DrawCommand::LineTo(point(0.0, 0.0)),
+                        ],
+                        winding_rule: FillRule::EvenOdd,
+                    }],
+                    shape_bounds: rect,
+                    edge_bounds: rect,
+                    id: 1,
+                },
+                &source,
+            );
+            let target = bitmap(b, [40, 80, 120, 255]);
+            let mut effect = CommandList::new();
+            effect.render_shape(
+                shape,
+                Transform {
+                    matrix: Matrix {
+                        a: 0.0,
+                        b: 1.0,
+                        c: -1.0,
+                        d: 0.0,
+                        tx: Twips::from_pixels(3.0),
+                        ty: Twips::from_pixels(1.0),
+                    },
+                    ..Default::default()
+                },
+            );
+            let mut commands = CommandList::new();
+            commands.blend(effect, RenderBlendMode::Builtin(mode));
+            // This switches from the shape shader to bitmap drawing after Lighten.
+            commands.commands.extend(effect_bitmap_black(b).commands);
+            let actual = pixels(b, target, commands);
+            for (i, pixel) in actual.chunks_exact(4).enumerate() {
+                let (x, y) = (i % 4, i / 4);
+                let expected = if x == 0 {
+                    [0.0, 0.0, 0.0, 255.0]
+                } else if (1..3).contains(&x) && (1..3).contains(&y) {
+                    if mode == BlendMode::Overlay {
+                        reference_overlay([40, 80, 120, 255], [128, 128, 128, 128])
+                    } else {
+                        reference_lighten([40, 80, 120, 255], [128, 128, 128, 128])
+                    }
+                } else {
+                    [40.0, 80.0, 120.0, 255.0]
+                };
+                assert_pixel(pixel, expected);
+            }
         }
     }
 }
@@ -515,4 +521,104 @@ fn effect_bitmap_black(b: &mut GlRenderBackend) -> CommandList {
         PixelSnapping::Never,
     );
     commands
+}
+
+fn reference_overlay(destination: [u8; 4], source: [u8; 4]) -> [f32; 4] {
+    let sa = source[3] as f32 / 255.0;
+    let da = destination[3] as f32 / 255.0;
+    let mut result = [0.0; 4];
+    for channel in 0..3 {
+        let s = if sa == 0.0 {
+            0.0
+        } else {
+            source[channel] as f32 / (255.0 * sa)
+        };
+        let d = if da == 0.0 {
+            0.0
+        } else {
+            destination[channel] as f32 / (255.0 * da)
+        };
+        let blended = if d <= 0.5 {
+            2.0 * s * d
+        } else {
+            1.0 - 2.0 * (1.0 - s) * (1.0 - d)
+        };
+        result[channel] = 255.0 * (sa * ((1.0 - da) * s + da * blended) + (1.0 - sa) * da * d);
+    }
+    result[3] = 255.0 * (sa + da * (1.0 - sa));
+    result
+}
+
+#[test]
+#[ignore = "requires surfaceless EGL/GLES3"]
+fn overlay_composites_texture_instead_of_covering_background() {
+    for quality in [StageQuality::High, StageQuality::Low] {
+        let mut fixture = Fixture::new(quality);
+        let b = &mut fixture.backend;
+        for (destination, source) in [
+            ([40, 128, 220, 255], [128, 128, 128, 255]), // Nearly neutral full screen gray.
+            ([40, 128, 220, 255], [0, 0, 0, 255]),
+            ([40, 128, 220, 255], [255, 255, 255, 255]),
+            ([40, 128, 220, 255], [24, 72, 112, 128]),
+            ([20, 64, 110, 128], [24, 72, 112, 128]), // Test both sides of the backdrop threshold.
+            ([20, 64, 110, 128], [0, 0, 0, 0]),
+            ([0, 0, 0, 0], [24, 72, 112, 128]),
+        ] {
+            let target = bitmap(b, destination);
+            let mut commands = CommandList::new();
+            let source_commands = effect(b, source);
+            commands.blend(
+                source_commands,
+                RenderBlendMode::Builtin(BlendMode::Overlay),
+            );
+            let actual = pixels(b, target, commands);
+            for pixel in actual.chunks_exact(4) {
+                assert_pixel(pixel, reference_overlay(destination, source));
+            }
+            assert_eq!(b.scratch_texture_pool.len(), 1);
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires surfaceless EGL/GLES3"]
+fn overlay_lighten_and_normal_restore_nested_bitmap_shader_state() {
+    let mut fixture = Fixture::new(StageQuality::High);
+    let b = &mut fixture.backend;
+    let target = bitmap(b, [40, 80, 120, 255]);
+    let light = effect(b, [128, 128, 128, 128]);
+    let nested_overlay = effect(b, [0, 0, 0, 128]);
+    let mut nested = CommandList::new();
+    nested.blend(nested_overlay, RenderBlendMode::Builtin(BlendMode::Overlay));
+    nested.commands.extend(light.commands);
+    let mut commands = CommandList::new();
+    commands.blend(nested, RenderBlendMode::Builtin(BlendMode::Lighten));
+    let black = bitmap(b, [0, 0, 0, 255]);
+    commands.render_bitmap(
+        black,
+        Transform {
+            matrix: Matrix {
+                a: 0.5,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        false,
+        PixelSnapping::Never,
+    );
+    let mut shaded = [0; 4];
+    for (channel, expected) in shaded
+        .iter_mut()
+        .zip(reference_overlay([40, 80, 120, 255], [0, 0, 0, 128]))
+    {
+        *channel = expected.round() as u8;
+    }
+    for (i, pixel) in pixels(b, target, commands).chunks_exact(4).enumerate() {
+        let expected = if i % 4 < 2 {
+            [0.0, 0.0, 0.0, 255.0]
+        } else {
+            reference_lighten(shaded, [128, 128, 128, 128])
+        };
+        assert_pixel(pixel, expected);
+    }
 }

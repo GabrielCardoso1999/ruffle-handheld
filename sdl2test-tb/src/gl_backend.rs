@@ -192,7 +192,7 @@ const UNIFORM_NAMES: [&str; NUM_UNIFORMS] = [
     "u_focal_point",
     "u_interpolation",
     "u_texture",
-    "u_lighten",
+    "u_blend_mode",
     "u_destination",
 ];
 
@@ -209,7 +209,7 @@ enum ShaderUniform {
     GradientFocalPoint,
     GradientInterpolation,
     BitmapTexture,
-    Lighten,
+    DestinationBlend,
     DestinationTexture,
 }
 
@@ -219,7 +219,7 @@ struct ShaderProgram {
     vertex_position_location: u32,
     vertex_color_location: u32,
     num_vertex_attributes: u32,
-    lighten: Cell<bool>,
+    destination_blend: Cell<i32>,
 }
 
 impl ShaderProgram {
@@ -272,14 +272,14 @@ impl ShaderProgram {
                 vertex_position_location,
                 vertex_color_location,
                 num_vertex_attributes,
-                lighten: Cell::new(false),
+                destination_blend: Cell::new(0),
             })
         }
     }
 
-    fn set_lighten(&self, gl: &glow::Context, enabled: bool) {
-        if self.lighten.replace(enabled) != enabled {
-            self.uniform1i(gl, ShaderUniform::Lighten, enabled as i32);
+    fn set_destination_blend(&self, gl: &glow::Context, mode: i32) {
+        if self.destination_blend.replace(mode) != mode {
+            self.uniform1i(gl, ShaderUniform::DestinationBlend, mode);
         }
     }
 
@@ -3055,12 +3055,21 @@ impl GlRenderBackend {
         }
     }
 
-    fn prepare_lighten_blend(
+    // These values match the shared fragment shader's u_blend_mode.
+    fn destination_blend_mode(&self) -> i32 {
+        match self.blend_modes.last() {
+            Some(RenderBlendMode::Builtin(BlendMode::Lighten)) => 1,
+            Some(RenderBlendMode::Builtin(BlendMode::Overlay)) => 2,
+            _ => 0,
+        }
+    }
+
+    fn prepare_destination_blend(
         &mut self,
         world: &[[f32; 4]; 4],
         bounds: [f32; 4],
     ) -> Option<ScratchTexture> {
-        if !matches!(self.blend_modes.last(), Some(RenderBlendMode::Builtin(BlendMode::Lighten)))
+        if self.destination_blend_mode() == 0
             || matches!(self.mask_state, MaskState::DrawMaskStencil | MaskState::ClearMaskStencil)
         {
             return None;
@@ -3097,7 +3106,7 @@ impl GlRenderBackend {
             self.renderbuffer_width as u32, self.renderbuffer_height as u32,
         ) {
             Ok(snapshot) => snapshot,
-            Err(error) => { log::error!("Unable to snapshot Lighten backdrop: {error}"); return None; }
+            Err(error) => { log::error!("Unable to snapshot blend backdrop: {error}"); return None; }
         };
         self.bind_texture_unit(1, snapshot.texture);
         unsafe {
@@ -3983,7 +3992,7 @@ impl GlRenderBackend {
         let add_color = [0.0; 4];
 
         self.set_stencil_state();
-        let backdrop = self.prepare_lighten_blend(&world_matrix, [0.0, 0.0, 1.0, 1.0]);
+        let backdrop = self.prepare_destination_blend(&world_matrix, [0.0, 0.0, 1.0, 1.0]);
 
         let program = &self.color_program;
 
@@ -3999,7 +4008,7 @@ impl GlRenderBackend {
 
         self.color_program
             .uniform_matrix4fv(&self.gl, ShaderUniform::WorldMatrix, &world_matrix);
-        program.set_lighten(&self.gl, backdrop.is_some());
+        program.set_destination_blend(&self.gl, backdrop.as_ref().map_or(0, |_| self.destination_blend_mode()));
         if Some(mult_color) != self.mult_color {
             self.color_program
                 .uniform4fv(&self.gl, ShaderUniform::MultColor, &mult_color);
@@ -4909,7 +4918,7 @@ impl CommandHandler for GlRenderBackend {
         let mult_color = transform.color_transform.mult_rgba_normalized();
         let add_color = transform.color_transform.add_rgba_normalized();
 
-        let backdrop = self.prepare_lighten_blend(&world_matrix, [0.0, 0.0, 1.0, 1.0]);
+        let backdrop = self.prepare_destination_blend(&world_matrix, [0.0, 0.0, 1.0, 1.0]);
         let draw = &self.bitmap_quad_draws[0];
         let bitmap_matrix = if let DrawType::Bitmap(BitmapDraw { matrix, .. }) = &draw.draw_type {
             matrix
@@ -4931,7 +4940,7 @@ impl CommandHandler for GlRenderBackend {
         }
 
         program.uniform_matrix4fv(&self.gl, ShaderUniform::WorldMatrix, &world_matrix);
-        program.set_lighten(&self.gl, backdrop.is_some());
+        program.set_destination_blend(&self.gl, backdrop.as_ref().map_or(0, |_| self.destination_blend_mode()));
         if Some(mult_color) != self.mult_color {
             program.uniform4fv(&self.gl, ShaderUniform::MultColor, &mult_color);
             self.mult_color = Some(mult_color);
@@ -4991,7 +5000,7 @@ impl CommandHandler for GlRenderBackend {
                 continue;
             }
 
-            let backdrop = self.prepare_lighten_blend(&world_matrix, draw.bounds);
+            let backdrop = self.prepare_destination_blend(&world_matrix, draw.bounds);
             self.bind_vertex_array(Some(draw.vao));
 
             let (program, program_index) = match &draw.draw_type {
@@ -5014,7 +5023,7 @@ impl CommandHandler for GlRenderBackend {
                 program.uniform4fv(&self.gl, ShaderUniform::AddColor, &add_color);
                 initialized_programs[program_index] = true;
             }
-            program.set_lighten(&self.gl, backdrop.is_some());
+            program.set_destination_blend(&self.gl, backdrop.as_ref().map_or(0, |_| self.destination_blend_mode()));
 
             match &draw.draw_type {
                 DrawType::Color => (),
