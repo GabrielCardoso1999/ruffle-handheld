@@ -27,7 +27,10 @@ use std::mem::swap;
 #[derive(Clone, Debug, Collect)]
 #[collect(no_drop)]
 pub struct PropertyMap<'gc, V>(
-    HashMap<AvmString<'gc>, SmallVec<[(Namespace<'gc>, V); 2]>, FnvBuildHasher>,
+    // Most local names have one namespace. Vtables clone this map for every
+    // subclass, so a second inline entry multiplies unused storage across
+    // thousands of classes. Overlapping namespaces still spill to the heap.
+    HashMap<AvmString<'gc>, SmallVec<[(Namespace<'gc>, V); 1]>, FnvBuildHasher>,
 );
 
 impl<V> Default for PropertyMap<'_, V> {
@@ -39,6 +42,25 @@ impl<V> Default for PropertyMap<'_, V> {
 impl<'gc, V> PropertyMap<'gc, V> {
     pub fn new() -> Self {
         Self(Default::default())
+    }
+
+    /// Exact equality for sharing immutable trait tables. Preserve namespace
+    /// versions, private identity and bucket order, including first-match lookup.
+    pub fn has_same_entries(&self, other: &Self) -> bool
+    where
+        V: PartialEq,
+    {
+        self.0.len() == other.0.len()
+            && self.0.iter().all(|(name, bucket)| {
+                other.0.get(name).is_some_and(|other_bucket| {
+                    bucket.len() == other_bucket.len()
+                        && bucket.iter().zip(other_bucket).all(
+                            |((ns, value), (other_ns, other_value))| {
+                                ns.exact_version_match(*other_ns) && value == other_value
+                            },
+                        )
+                })
+            })
     }
 
     pub fn get(&self, name: QName<'gc>) -> Option<&V> {
@@ -158,5 +180,49 @@ impl<'gc, V> PropertyMap<'gc, V> {
         }
 
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::avm2::api_version::ApiVersion;
+    use crate::string::{AvmStringInterner, StringContext};
+
+    #[test]
+    fn trait_table_sharing_requires_exact_namespace_entries() {
+        let mut arena = gc_arena::Arena::<gc_arena::Rootable![AvmStringInterner<'_>]>::new(|mc| {
+            AvmStringInterner::new(mc)
+        });
+        arena.mutate_root(|mc, interner| {
+            let mut strings = StringContext::from_parts(mc, interner);
+            let name = AvmString::new_ascii_static(mc, b"value");
+            let package = AvmString::new_ascii_static(mc, b"package");
+            let other_package = AvmString::new_ascii_static(mc, b"other");
+            let ns = Namespace::package(package, ApiVersion::SWF_16, &mut strings);
+            let other_ns = Namespace::package(other_package, ApiVersion::SWF_16, &mut strings);
+            let newer_ns = Namespace::package(package, ApiVersion::SWF_17, &mut strings);
+
+            let mut original = PropertyMap::new();
+            original.insert(QName::new(ns, name), 1);
+            original.insert(QName::new(other_ns, name), 2);
+            let mut cloned = original.clone();
+            assert!(original.has_same_entries(&cloned));
+            *cloned.get_mut(QName::new(ns, name)).unwrap() = 3;
+            assert!(!original.has_same_entries(&cloned));
+            assert_eq!(original.get(QName::new(ns, name)), Some(&1));
+
+            let mut reversed = PropertyMap::new();
+            reversed.insert(QName::new(other_ns, name), 2);
+            reversed.insert(QName::new(ns, name), 1);
+            assert!(!original.has_same_entries(&reversed));
+
+            let mut different_version = PropertyMap::new();
+            different_version.insert(QName::new(newer_ns, name), 1);
+            different_version.insert(QName::new(other_ns, name), 2);
+            assert!(!original.has_same_entries(&different_version));
+            assert_eq!(original.get(QName::new(newer_ns, name)), Some(&1));
+            assert_eq!(different_version.get(QName::new(newer_ns, name)), Some(&1));
+        });
     }
 }

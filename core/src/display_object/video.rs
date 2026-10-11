@@ -440,7 +440,8 @@ impl<'gc> TDisplayObject<'gc> for Video<'gc> {
     }
 
     fn construct_frame(self, context: &mut UpdateContext<'gc>) {
-        if self.movie().is_action_script_3() && self.object2().is_none() {
+        // Most visits are to objects that were already constructed.
+        if self.object2().is_none() && self.movie().is_action_script_3() {
             let video_constr = context.avm2.classes().video;
             let object =
                 Avm2StageObject::for_display_object(context.gc(), self.into(), video_constr);

@@ -183,8 +183,10 @@ pub struct UpdateContext<'gc> {
     pub update_start: Instant,
 
     /// The maximum amount of time that can be called before a `Error::ExecutionTimeout`
-    /// is raised. This defaults to 15 seconds but can be changed.
-    pub max_execution_duration: Duration,
+    /// is raised. Explicit host settings override the root SWF, then default to 15 seconds.
+    pub max_execution_duration: &'gc mut Duration,
+
+    pub execution_duration_override: Option<Duration>,
 
     /// A tracker for the current keyboard focused element
     pub focus_tracker: FocusTracker<'gc>,
@@ -340,7 +342,19 @@ impl<'gc> UpdateContext<'gc> {
     /// This should only be called once, as it makes no attempt at proper clean-up
     /// of previous stage contents. If you need to load a new root movie, you
     /// should use `replace_root_movie`.
-    pub fn set_root_movie(&mut self, movie: SwfMovie) {
+    pub fn set_root_movie(&mut self, mut movie: SwfMovie) {
+        self.load_manager.share_movie_data(&mut movie);
+        // Resolve before root instantiation, so initialization uses the same limit
+        // as later updates. Replacing the root also resets an absent declaration.
+        *self.max_execution_duration = self
+            .execution_duration_override
+            .or_else(|| {
+                movie
+                    .script_timeout_seconds()
+                    .map(|seconds| Duration::from_secs(seconds.into()))
+            })
+            .unwrap_or(Duration::from_secs(15));
+
         if !self.forced_frame_rate {
             *self.frame_rate = movie.frame_rate().into();
         }

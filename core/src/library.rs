@@ -126,6 +126,9 @@ pub struct MovieLibrary<'gc> {
     jpeg_tables: Option<Vec<u8>>,
     fonts: FontMap<'gc>,
     avm2_domain: Option<Avm2Domain<'gc>>,
+    /// A script-free prototype sharing a fully preloaded AVM1 timeline.
+    #[cfg(feature = "avm1_static_movie_cache")]
+    pub(crate) cached_avm1_root: Option<crate::display_object::MovieClip<'gc>>,
 }
 
 impl<'gc> MovieLibrary<'gc> {
@@ -138,6 +141,8 @@ impl<'gc> MovieLibrary<'gc> {
             jpeg_tables: None,
             fonts: Default::default(),
             avm2_domain: None,
+            #[cfg(feature = "avm1_static_movie_cache")]
+            cached_avm1_root: None,
         }
     }
 

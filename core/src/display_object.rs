@@ -2296,6 +2296,21 @@ pub trait TDisplayObject<'gc>:
     ///    as properties on the class
     fn construct_frame(self, _context: &mut UpdateContext<'gc>) {}
 
+    /// Only these leaf implementations have no work after their AVM2 object
+    /// exists. Buttons and containers still execute their complete lifecycle.
+    #[no_dynamic]
+    fn construct_frame_if_needed(self, context: &mut UpdateContext<'gc>) {
+        let object: DisplayObject<'gc> = self.into();
+        let leaf = matches!(object, DisplayObject::Graphic(_) | DisplayObject::MorphShape(_)
+            | DisplayObject::Text(_) | DisplayObject::EditText(_) | DisplayObject::Video(_));
+        let allocated = if leaf || context.avm2.profiler.is_some() { self.object2().is_some() } else { false };
+        let skip = leaf && allocated;
+        if let Some(profile) = &context.avm2.profiler {
+            profile.borrow_mut().record_construct_visit(skip, !allocated);
+        }
+        if !skip { self.construct_frame(context); }
+    }
+
     /// To be called when an AVM2 display object has finished being constructed.
     ///
     /// This function must be called once and ONLY once, after the object's
@@ -2315,6 +2330,9 @@ pub trait TDisplayObject<'gc>:
     #[no_dynamic]
     #[inline(never)]
     fn on_construction_complete(self, context: &mut UpdateContext<'gc>) {
+        if context.avm2.object_census.is_some() {
+            if let Some(object) = self.object2() { context.avm2.profile_object(object.into()); }
+        }
         let placed_by_avm2_script = self.placed_by_avm2_script();
         self.fire_added_events(context);
         // Check `self.placed_by_avm2_script()` before we fire events, since those
@@ -2388,11 +2406,52 @@ pub trait TDisplayObject<'gc>:
         }
     }
 
+    /// Invalidate structural script summaries before changing this node's children
+    /// or registering a script. Button/loader branches are always conservative,
+    /// so their nonstandard child/parent relationships cannot hide work.
+    #[no_dynamic]
+    fn invalidate_frame_script_work(self) {
+        let mut node: Option<DisplayObject<'gc>> = Some(self.into());
+        while let Some(current) = node {
+            if let Some(clip) = current.as_movie_clip() {
+                clip.clear_frame_script_work_cache();
+            }
+            node = current.parent();
+        }
+    }
+
+    #[no_dynamic]
+    fn may_have_frame_script_work(self) -> bool {
+        match self.into() {
+            DisplayObject::Graphic(_)
+            | DisplayObject::MorphShape(_)
+            | DisplayObject::Text(_)
+            | DisplayObject::EditText(_)
+            | DisplayObject::Video(_)
+            | DisplayObject::Bitmap(_) => false,
+            DisplayObject::MovieClip(clip) => clip.may_have_frame_script_work(),
+            // In particular, SimpleButton has state-order side effects even
+            // when its states don't contain scripts.
+            _ => true,
+        }
+    }
+
+    #[no_dynamic]
+    fn run_frame_scripts_if_needed(self, context: &mut UpdateContext<'gc>) {
+        let skip = context.avm2.timeline_script_cache_enabled && !self.may_have_frame_script_work();
+        if let Some(profile) = &context.avm2.profiler {
+            profile.borrow_mut().record_script_tree_visit(skip);
+        }
+        if !skip {
+            self.run_frame_scripts(context);
+        }
+    }
+
     /// Run any frame scripts (if they exist and this object needs to run them).
     fn run_frame_scripts(self, context: &mut UpdateContext<'gc>) {
         if let Some(container) = self.as_container() {
             for child in container.iter_render_list() {
-                child.run_frame_scripts(context);
+                child.run_frame_scripts_if_needed(context);
             }
         }
     }

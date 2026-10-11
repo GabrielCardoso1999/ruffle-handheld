@@ -516,6 +516,12 @@ pub fn verify_method<'gc>(
         jump_targets,
     )?;
 
+    // The verified instruction stream is immutable after publication. Optimization
+    // can remove instructions, so retaining the growable buffer's spare capacity
+    // wastes memory for every method that has already been verified.
+    verified_code.shrink_to_fit();
+    new_exceptions.shrink_to_fit();
+
     Ok(VerifiedMethodInfo {
         parsed_code: verified_code,
         exceptions: new_exceptions,

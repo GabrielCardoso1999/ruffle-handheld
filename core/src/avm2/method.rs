@@ -153,6 +153,13 @@ impl core::fmt::Debug for Method<'_> {
 }
 
 impl<'gc> Method<'gc> {
+    pub(super) fn profile_key(self) -> (usize, u32) {
+        (Rc::as_ptr(&self.0.abc) as usize, self.0.abc_method)
+    }
+
+    pub(super) fn profile_abc(self) -> std::rc::Weak<AbcFile> {
+        Rc::downgrade(&self.0.abc)
+    }
     /// Construct a `Method` from an `AbcFile` and method index.
     pub fn from_method_index(
         txunit: TranslationUnit<'gc>,
@@ -265,7 +272,17 @@ impl<'gc> Method<'gc> {
 
         match &self.0.method_kind {
             MethodKind::Bytecode { verified_info } if verified_info.get().is_none() => {
+                let _profile = super::profile::Profiler::method(
+                    &activation.context.avm2.profiler, self, super::profile::Kind::Verify,
+                );
                 let info = crate::avm2::verify::verify_method(activation, self)?;
+                if let Some(profile) = &activation.context.avm2.profiler {
+                    let op_size = std::mem::size_of::<super::op::Op<'gc>>();
+                    profile.borrow_mut().record_verified(
+                        info.parsed_code.len() * op_size,
+                        info.parsed_code.capacity() * op_size,
+                    );
+                }
 
                 Gc::write(activation.gc(), self.0);
 

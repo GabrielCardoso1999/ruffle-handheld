@@ -125,12 +125,12 @@ opt-level = 0
 [profile.dev]
 panic = "unwind"
 
-[profile.release]
-panic = "abort" # panic时直接终止，不进行栈展开，可减小二进制体积
-opt-level = 2        # 启用2级别的代码性能优化
-lto = true           # 启用“胖”链接时优化 (LTO)，进行跨模块的全局优化
-codegen-units = 1    # 将代码生成单元设为1，允许编译器进行更深度的优化 
-strip = true         # 剥离调试符号，进一步减小二进制文件体积
+#[profile.release]
+#panic = "abort" # panic时直接终止，不进行栈展开，可减小二进制体积
+#opt-level = 2        # 启用2级别的代码性能优化
+#lto = true           # 启用“胖”链接时优化 (LTO)，进行跨模块的全局优化
+#codegen-units = 1    # 将代码生成单元设为1，允许编译器进行更深度的优化 
+#strip = true         # 剥离调试符号，进一步减小二进制文件体积
 
 [profile.dev.package.h263-rs]
 opt-level = 3

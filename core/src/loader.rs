@@ -52,6 +52,9 @@ use swf::read::{extract_swz, read_compression_type};
 use thiserror::Error;
 use url::{ParseError, Url, form_urlencoded};
 
+#[cfg(feature = "swf_data_cache")]
+mod swf_data_cache;
+
 new_key_type! {
     pub struct LoaderHandle;
 }
@@ -215,12 +218,26 @@ impl From<crate::avm1::Error<'_>> for Error {
 /// Holds all in-progress loads for the player.
 #[derive(Collect)]
 #[collect(no_drop)]
-pub struct LoadManager<'gc>(SlotMap<LoaderHandle, MovieLoader<'gc>>);
+pub struct LoadManager<'gc> {
+    loaders: SlotMap<LoaderHandle, MovieLoader<'gc>>,
+    #[cfg(feature = "swf_data_cache")]
+    #[collect(require_static)]
+    movie_data_cache: swf_data_cache::MovieDataCache,
+}
 
 impl<'gc> LoadManager<'gc> {
     /// Construct a new `LoadManager`.
     pub fn new() -> Self {
-        Self(SlotMap::with_key())
+        Self {
+            loaders: SlotMap::with_key(),
+            #[cfg(feature = "swf_data_cache")]
+            movie_data_cache: Default::default(),
+        }
+    }
+
+    pub(crate) fn share_movie_data(&mut self, _movie: &mut SwfMovie) {
+        #[cfg(feature = "swf_data_cache")]
+        self.movie_data_cache.share(_movie);
     }
 
     /// Add a new loader to the `LoadManager`.
@@ -233,7 +250,7 @@ impl<'gc> LoadManager<'gc> {
     /// Movie loaders are removed automatically after the loader status is set
     /// accordingly.
     pub fn add_loader(&mut self, loader: MovieLoader<'gc>) -> LoaderHandle {
-        let handle = self.0.insert(loader);
+        let handle = self.loaders.insert(loader);
         let loader = self.get_loader_mut(handle).unwrap();
         loader.self_handle = Some(handle);
         handle
@@ -242,17 +259,17 @@ impl<'gc> LoadManager<'gc> {
     /// Remove a completed loader.
     /// This is used to remove a loader after the loading or unloading process has completed.
     pub fn remove_loader(&mut self, handle: LoaderHandle) {
-        self.0.remove(handle);
+        self.loaders.remove(handle);
     }
 
     /// Retrieve a loader by handle.
     pub fn get_loader(&self, handle: LoaderHandle) -> Option<&MovieLoader<'gc>> {
-        self.0.get(handle)
+        self.loaders.get(handle)
     }
 
     /// Retrieve a loader by handle for mutation.
     pub fn get_loader_mut(&mut self, handle: LoaderHandle) -> Option<&mut MovieLoader<'gc>> {
-        self.0.get_mut(handle)
+        self.loaders.get_mut(handle)
     }
 
     /// Kick off a movie clip load.
@@ -319,9 +336,10 @@ impl<'gc> LoadManager<'gc> {
                             let movie = SwfMovie::from_data(&body, url.clone(), Some(url.clone()))
                                 .expect("Could not load movie");
 
-                            let movie = Arc::new(movie);
-
                             player.lock().unwrap().mutate_with_update_context(|uc| {
+                                let mut movie = movie;
+                                uc.load_manager.share_movie_data(&mut movie);
+                                let movie = Arc::new(movie);
                                 let importer_movie = importer_movie.fetch(uc);
                                 let clip = MovieClip::new_import_assets(uc, movie, importer_movie);
 
@@ -393,13 +411,13 @@ impl<'gc> LoadManager<'gc> {
         // is not defined. The container should be replaced with something
         // that preserves insertion order, such as `LinkedHashMap` -
         // unfortunately that doesn't provide automatic key generation.
-        let mut loaders: Vec<_> = self.0.keys().collect();
+        let mut loaders: Vec<_> = self.loaders.keys().collect();
         // `SlotMap` doesn't provide reverse iteration, so reversing afterwards.
         loaders.reverse();
 
         // Removing the keys from `loaders` whose movie hasn't loaded yet.
         loaders.retain(|handle| {
-            self.0
+            self.loaders
                 .get_mut(*handle)
                 .expect("valid key")
                 .movie_clip_loaded(queue, strings)
@@ -407,7 +425,7 @@ impl<'gc> LoadManager<'gc> {
 
         // Cleaning up the loaders that are done.
         for index in loaders {
-            self.0.remove(index);
+            self.loaders.remove(index);
         }
     }
 
@@ -416,7 +434,7 @@ impl<'gc> LoadManager<'gc> {
     /// Returns true if *all* loaders finished preloading.
     pub fn preload_tick(context: &mut UpdateContext<'gc>, limit: &mut ExecutionLimit) -> bool {
         let mut did_finish = true;
-        let handles: Vec<_> = context.load_manager.0.iter().map(|(h, _)| h).collect();
+        let handles: Vec<_> = context.load_manager.loaders.iter().map(|(h, _)| h).collect();
 
         for handle in handles {
             let status = match context.load_manager.get_loader(handle) {
@@ -445,7 +463,7 @@ impl<'gc> LoadManager<'gc> {
         {
             movie.try_fire_loaderinfo_events(context);
         }
-        let handles: Vec<_> = context.load_manager.0.iter().map(|(h, _)| h).collect();
+        let handles: Vec<_> = context.load_manager.loaders.iter().map(|(h, _)| h).collect();
         for handle in handles {
             if let Some(MovieLoader { target_clip, .. }) = context.load_manager.get_loader(handle)
                 && let Some(movie) = target_clip.as_movie_clip()
@@ -1610,6 +1628,28 @@ impl<'gc> MovieLoader<'gc> {
                     movie.set_force_avm1();
                 }
 
+                uc.load_manager.share_movie_data(&mut movie);
+
+                #[cfg(feature = "avm1_static_movie_cache")]
+                if !from_bytes
+                    && matches!(vm_data, MovieLoaderVMData::Avm1 { .. })
+                {
+                    // The library owns parsed definitions for every loaded movie.
+                    // Repeated loads must not create another permanent copy of an
+                    // identical movie and its GPU assets. Network requests still
+                    // complete normally; compare the actual response contents.
+                    let cached = uc.library.known_movies().find(|candidate| {
+                        same_static_avm1_movie(candidate, &movie)
+                            && uc
+                                .library
+                                .library_for_movie(candidate.clone())
+                                .is_some_and(|library| library.cached_avm1_root.is_some())
+                    });
+                    cached.unwrap_or_else(|| Arc::new(movie))
+                } else {
+                    Arc::new(movie)
+                }
+                #[cfg(not(feature = "avm1_static_movie_cache"))]
                 Arc::new(movie)
             }
             ContentType::Gif | ContentType::Jpeg | ContentType::Png => {
@@ -2787,4 +2827,79 @@ pub fn upload_file<'gc>(
             Ok(())
         })
     })
+}
+
+#[cfg(feature = "avm1_static_movie_cache")]
+fn same_static_avm1_movie(candidate: &SwfMovie, movie: &SwfMovie) -> bool {
+    candidate.url() == movie.url()
+        && candidate.loader_url() == movie.loader_url()
+        && candidate.parameters() == movie.parameters()
+        && candidate.version() == movie.version()
+        && candidate.frame_rate() == movie.frame_rate()
+        && candidate.num_frames() == movie.num_frames()
+        && candidate.stage_size() == movie.stage_size()
+        && candidate.compressed_len() == movie.compressed_len()
+        && !candidate.is_action_script_3()
+        && candidate.data() == movie.data()
+}
+
+#[cfg(all(test, feature = "avm1_static_movie_cache"))]
+mod static_movie_cache_tests {
+    use super::*;
+
+    fn movie(url: &str, loader: Option<&str>, rate: u16, frames: u16, payload: &[u8]) -> SwfMovie {
+        let mut header = swf::Header::default_with_swf_version(8);
+        header.frame_rate = swf::Fixed8::from_f64(f64::from(rate));
+        header.num_frames = frames;
+        let mut bytes = Vec::new();
+        swf::write::write_swf_raw_tags(&header, payload, &mut bytes).unwrap();
+        SwfMovie::from_data(&bytes, url.into(), loader.map(str::to_owned)).unwrap()
+    }
+
+    #[test]
+    fn reuses_identical_static_movie_and_rejects_changed_content_or_origin() {
+        let original = movie("file:///fighter/a.swf", None, 30, 1, &[0, 0]);
+        assert!(same_static_avm1_movie(
+            &original,
+            &movie("file:///fighter/a.swf", None, 30, 1, &[0, 0])
+        ));
+        for changed in [
+            movie("file:///fighter/b.swf", None, 30, 1, &[0, 0]),
+            movie(
+                "file:///fighter/a.swf",
+                Some("file:///other.swf"),
+                30,
+                1,
+                &[0, 0],
+            ),
+            movie("file:///fighter/a.swf", None, 20, 1, &[0, 0]),
+            movie("file:///fighter/a.swf", None, 30, 2, &[0, 0]),
+            movie("file:///fighter/a.swf", None, 30, 1, &[0x40, 0]),
+        ] {
+            assert!(!same_static_avm1_movie(&original, &changed));
+        }
+    }
+
+    #[test]
+    fn network_avm1_requires_identical_response_and_loading_context() {
+        let url = "https://example.com/fighter.swf?version=1";
+        let original = movie(url, Some("https://example.com/game.swf"), 30, 1, &[0, 0]);
+        assert!(same_static_avm1_movie(
+            &original,
+            &movie(url, Some("https://example.com/game.swf"), 30, 1, &[0, 0])
+        ));
+        for changed in [
+            movie(url, Some("https://example.com/game.swf"), 30, 1, &[0x40, 0]),
+            movie(
+                "https://other.example/fighter.swf?version=1",
+                Some("https://example.com/game.swf"),
+                30,
+                1,
+                &[0, 0],
+            ),
+            movie(url, Some("https://other.example/game.swf"), 30, 1, &[0, 0]),
+        ] {
+            assert!(!same_static_avm1_movie(&original, &changed));
+        }
+    }
 }

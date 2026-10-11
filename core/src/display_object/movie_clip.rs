@@ -210,6 +210,10 @@ pub struct MovieClipData<'gc> {
 
     has_pending_script: Cell<bool>,
 
+    /// Structural summary only; never used to skip construction or broadcasts.
+    /// No GC references or render-list snapshots are retained by this cache.
+    frame_script_work: Cell<Option<bool>>,
+
     /// Force enable button mode, which causes all mouse-related events to
     /// trigger on this clip rather than any input-eligible children.
     button_mode: Cell<bool>,
@@ -254,6 +258,7 @@ impl<'gc> MovieClipData<'gc> {
             last_queued_script_frame: Cell::new(None),
             queued_script_frame: Cell::new(0),
             has_pending_script: Cell::new(false),
+            frame_script_work: Cell::new(None),
             queued_goto_frame: Cell::new(None),
             drop_target: Lock::new(None),
             queued_tags: Default::default(),
@@ -277,6 +282,13 @@ impl<'gc> MovieClip<'gc> {
     pub fn new(movie: Arc<SwfMovie>, mc: &Mutation<'gc>) -> Self {
         let shared = MovieClipShared::empty(movie);
         MovieClip(Gc::new(mc, MovieClipData::new(shared, mc)))
+    }
+
+    #[cfg(feature = "avm1_static_movie_cache")]
+    fn static_avm1_prototype(self, mc: &Mutation<'gc>) -> Self {
+        let prototype = MovieClip::new(self.movie(), mc);
+        unlock!(Gc::write(mc, prototype.0), MovieClipData, shared).set(self.0.shared.get());
+        prototype
     }
 
     pub fn new_with_avm2(
@@ -373,10 +385,21 @@ impl<'gc> MovieClip<'gc> {
         is_root: bool,
         loader_info: Option<LoaderInfoObject<'gc>>,
     ) {
+        self.invalidate_frame_script_work();
         let write = Gc::write(context.gc(), self.0);
         let movie =
             movie.unwrap_or_else(|| Arc::new(SwfMovie::empty(write.movie().version(), None)));
         let total_frames = movie.num_frames();
+        #[cfg(feature = "avm1_static_movie_cache")]
+        let cached_shared = if loader_info.is_none() && !movie.is_action_script_3() {
+            context
+                .library
+                .library_for_movie(movie.clone())
+                .and_then(|library| library.cached_avm1_root)
+                .map(|prototype| prototype.0.shared.get())
+        } else {
+            None
+        };
         assert!(
             write.shared.get().loader_info.is_none(),
             "Called replace_movie on a clip with LoaderInfo set"
@@ -391,6 +414,12 @@ impl<'gc> MovieClip<'gc> {
             context.gc(),
             MovieClipShared::with_data(0, movie.into(), total_frames, loader_info, None),
         ));
+        #[cfg(feature = "avm1_static_movie_cache")]
+        if let Some(shared) = cached_shared {
+            // Share definitions and preload metadata, while the target's playback,
+            // display list and script object remain independent.
+            unlock!(write, MovieClipData, shared).set(shared);
+        }
         write.tag_stream_pos.set(0);
         write.flags.set(MovieClipFlags::PLAYING);
         write.current_frame.set(0);
@@ -569,7 +598,7 @@ impl<'gc> MovieClip<'gc> {
             Ok(true)
         };
         let is_finished = !progress.awaiting_import.get()
-            && (end_tag_found || result.is_err() || !result.unwrap_or_default());
+            && (end_tag_found || result.is_err() || !result.as_ref().copied().unwrap_or_default());
 
         shared.import_exports_of_importer(context);
 
@@ -581,6 +610,20 @@ impl<'gc> MovieClip<'gc> {
             }
             // Flag the movie as fully preloaded when we hit the end of the tag stream.
             progress.next_preload_chunk.set(u64::MAX);
+            #[cfg(feature = "avm1_static_movie_cache")]
+            if result.is_ok()
+                && shared.id == 0
+                && shared.loader_info.is_none()
+                && shared.importer_movie.is_none()
+                && !swf.movie.is_action_script_3()
+                && swf.len() == swf.movie.data().len()
+            {
+                let prototype = self.static_avm1_prototype(context.gc());
+                let library = context.library.library_for_movie_mut(swf.movie.clone());
+                if library.cached_avm1_root.is_none() {
+                    library.cached_avm1_root = Some(prototype);
+                }
+            }
         } else {
             let next_chunk =
                 (reader.get_ref().as_ptr() as u64).saturating_sub(swf.data().as_ptr() as u64);
@@ -791,6 +834,25 @@ impl<'gc> MovieClip<'gc> {
         self.0.has_pending_script.get()
     }
 
+    pub(crate) fn clear_frame_script_work_cache(self) {
+        self.0.frame_script_work.set(None);
+    }
+
+    pub(crate) fn may_have_frame_script_work(self) -> bool {
+        if let Some(work) = self.0.frame_script_work.get() {
+            return work;
+        }
+        let data = self.0.cell.borrow();
+        let work = self.0.queued_goto_frame.get().is_some()
+            || data.frame_scripts.iter().any(Option::is_some)
+            || data
+                .container
+                .iter_render_list()
+                .any(|child| child.may_have_frame_script_work());
+        self.0.frame_script_work.set(Some(work));
+        work
+    }
+
     pub fn set_has_pending_script(self, value: bool) {
         self.0.has_pending_script.set(value);
     }
@@ -871,6 +933,7 @@ impl<'gc> MovieClip<'gc> {
                 // On all other versions, as well as in SWFv9 for gotos not to
                 // the current frame, the goto is properly queued.
 
+                self.invalidate_frame_script_work();
                 self.0.queued_goto_frame.set(Some(frame));
 
                 // If we have a frame script on that frame, add ourselves to the
@@ -2106,6 +2169,7 @@ impl<'gc> MovieClip<'gc> {
         callable: Option<Avm2Object<'gc>>,
         context: &mut UpdateContext<'gc>,
     ) {
+        self.invalidate_frame_script_work();
         let current_frame = self.current_frame();
 
         let write = unlock!(Gc::write(context.gc(), self.0), MovieClipData, cell);
@@ -2382,6 +2446,18 @@ impl<'gc> MovieClip<'gc> {
     }
 
     pub fn run_local_frame_scripts(self, context: &mut UpdateContext<'gc>) {
+        if let Some(profile) = &context.avm2.profiler {
+            profile.borrow_mut().record_script_visit(self.has_pending_script(), self.0.queued_goto_frame.get().is_some());
+        }
+        // Preserve queued gotos even when there is no local script to run.
+        let stale = self.has_pending_script()
+            && self.last_queued_script_frame() == Some(self.0.queued_script_frame.get());
+        if stale && let Some(profile) = &context.avm2.profiler {
+            profile.borrow_mut().record_stale_script_skip();
+        }
+        if (!self.has_pending_script() || stale) && self.0.queued_goto_frame.get().is_none() {
+            return;
+        }
         let avm2_object = self.0.object2.get();
 
         if let Some(avm2_object) = avm2_object
@@ -2401,6 +2477,9 @@ impl<'gc> MovieClip<'gc> {
                 let is_fresh_frame = self.last_queued_script_frame() != Some(frame_id);
 
                 if is_fresh_frame && let Some(callable) = self.frame_script(frame_id) {
+                    if let Some(profile) = &context.avm2.profiler {
+                        profile.borrow_mut().record_script_execution();
+                    }
                     let callable = Avm2Value::from(callable);
 
                     self.set_last_queued_script_frame(Some(frame_id));
@@ -2531,8 +2610,10 @@ impl<'gc> TDisplayObject<'gc> for MovieClip<'gc> {
     fn construct_frame(self, context: &mut UpdateContext<'gc>) {
         // AVM1 code expects to execute in line with timeline instructions, so
         // it's exempted from frame construction.
-        if self.movie().is_action_script_3()
-            && (self.frames_loaded() >= 1 || self.header_frames() == 0)
+        let shared = self.0.shared.get();
+        // Inspect the shared movie without cloning its Arc on every tree visit.
+        if shared.swf.movie.is_action_script_3()
+            && (shared.preload_progress.cur_preload_frame.get() > 1 || shared.header_frames == 0)
         {
             let is_load_frame = !self.0.initialized();
             let needs_construction = if self.0.object2.get().is_none() {
@@ -2580,7 +2661,7 @@ impl<'gc> TDisplayObject<'gc> for MovieClip<'gc> {
                         }
                     }
 
-                    child.construct_frame(context);
+                    child.construct_frame_if_needed(context);
                 }
             }
         }
@@ -2596,7 +2677,7 @@ impl<'gc> TDisplayObject<'gc> for MovieClip<'gc> {
         self.run_local_frame_scripts(context);
 
         for child in self.iter_render_list() {
-            child.run_frame_scripts(context);
+            child.run_frame_scripts_if_needed(context);
         }
     }
 
@@ -2808,6 +2889,7 @@ impl<'gc> TDisplayObjectContainer<'gc> for MovieClip<'gc> {
     }
 
     fn raw_container_mut(&self, mc: &Mutation<'gc>) -> RefMut<'_, ChildContainer<'gc>> {
+        self.invalidate_frame_script_work();
         let write = unlock!(Gc::write(mc, self.0), MovieClipData, cell);
         RefMut::map(write.borrow_mut(), |r| &mut r.container)
     }
@@ -3910,6 +3992,8 @@ impl<'gc, 'a> MovieClipShared<'gc> {
     #[inline]
     fn script_limits(&self, reader: &mut SwfStream<'a>, avm: &mut Avm1<'gc>) -> Result<(), Error> {
         let max_recursion_depth = reader.read_u16()?;
+        // The root movie's timeout is selected before instantiation by
+        // UpdateContext::set_root_movie; child movies must not override it.
         let _timeout_in_seconds = reader.read_u16()?;
 
         avm.set_max_recursion_depth(max_recursion_depth);
@@ -4938,3 +5022,29 @@ impl ClipEventHandler {
         }
     }
 }
+
+#[cfg(all(test, feature = "avm1_static_movie_cache"))]
+mod static_movie_cache_tests {
+    use super::*;
+
+    #[test]
+    fn cached_prototype_shares_definitions_without_retaining_playback_state() {
+        let arena = gc_arena::Arena::<gc_arena::Rootable![MovieClip<'_>]>::new(|mc| {
+            let playing = MovieClip::new(Arc::new(SwfMovie::empty(8, None)), mc);
+            playing.0.current_frame.set(7);
+            playing.0.tag_stream_pos.set(42);
+            playing.0.flags.set(MovieClipFlags::PLAYING);
+            let prototype = playing.static_avm1_prototype(mc);
+            assert!(Gc::ptr_eq(playing.0.shared.get(), prototype.0.shared.get()));
+            assert_eq!(prototype.0.current_frame.get(), 0);
+            assert_eq!(prototype.0.tag_stream_pos.get(), 0);
+            assert!(prototype.0.object1.get().is_none());
+            prototype
+        });
+        arena.mutate(|_, prototype| assert_eq!(prototype.0.current_frame.get(), 0));
+    }
+}
+
+#[cfg(test)]
+#[path = "movie_clip_script_tests.rs"]
+mod frame_script_cache_tests;

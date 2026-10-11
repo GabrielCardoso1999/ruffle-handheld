@@ -99,7 +99,8 @@ impl<'gc> TDisplayObject<'gc> for MorphShape<'gc> {
 
     /// Construct objects placed on this frame.
     fn construct_frame(self, context: &mut UpdateContext<'gc>) {
-        if self.movie().is_action_script_3() && self.object2().is_none() {
+        // Most visits are to objects that were already constructed.
+        if self.object2().is_none() && self.movie().is_action_script_3() {
             let class = context.avm2.classes().morphshape;
             let object = Avm2StageObject::for_display_object(context.gc(), self.into(), class);
             // We don't need to call the initializer method, as AVM2 can't link

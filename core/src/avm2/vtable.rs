@@ -1,3 +1,4 @@
+use super::slot_storage::{SlotEncoding, SlotLayout, build_layout};
 use crate::avm2::activation::Activation;
 use crate::avm2::error::{Error, make_error_1107};
 use crate::avm2::metadata::Metadata;
@@ -13,12 +14,31 @@ use crate::context::UpdateContext;
 use crate::string::{AvmString, StringContext};
 use gc_arena::barrier::{field, unlock};
 use gc_arena::lock::Lock;
-use gc_arena::{Collect, Gc, Mutation};
+use gc_arena::{Collect, Gc, GcWeak, Mutation};
 use std::collections::HashMap;
+use std::rc::Rc;
 
 #[derive(Collect, Clone, Copy)]
 #[collect(no_drop)]
 pub struct VTable<'gc>(Gc<'gc, VTableData<'gc>>);
+
+#[derive(Collect, Clone, Copy)]
+#[collect(no_drop)]
+pub(super) struct WeakVTable<'gc>(GcWeak<'gc, VTableData<'gc>>);
+
+impl<'gc> WeakVTable<'gc> {
+    pub(super) fn upgrade(self, mc: &Mutation<'gc>) -> Option<VTable<'gc>> {
+        self.0.upgrade(mc).map(VTable)
+    }
+    pub(super) fn matches(self, table: VTable<'gc>) -> bool {
+        self.0.as_ptr() == Gc::as_ptr(table.0)
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_dropped(self) -> bool {
+        self.0.is_dropped()
+    }
+}
 
 #[derive(Collect, Default)]
 #[collect(no_drop)]
@@ -27,7 +47,7 @@ struct VTableData<'gc> {
 
     protected_namespace: Option<Namespace<'gc>>,
 
-    resolved_traits: PropertyMap<'gc, Property>,
+    resolved_traits: Rc<PropertyMap<'gc, Property>>,
 
     /// Use hashmaps for the metadata tables because metadata will rarely be present on traits
     slot_metadata_table: HashMap<usize, Box<[Metadata<'gc>]>>,
@@ -36,6 +56,8 @@ struct VTableData<'gc> {
 
     /// slot_table is indexed by `slot_id`
     slot_table: Box<[SlotInfo<'gc>]>,
+    #[collect(require_static)]
+    slot_layout: Option<Rc<SlotLayout>>,
 
     /// method_table is indexed by `disp_id`
     method_table: Box<[ClassBoundMethod<'gc>]>,
@@ -52,6 +74,12 @@ impl PartialEq for VTable<'_> {
 pub struct SlotInfo<'gc> {
     property_class: Lock<PropertyClass<'gc>>,
     pub default_value: Value<'gc>,
+}
+
+impl<'gc> SlotInfo<'gc> {
+    pub(super) fn property_class(&self) -> PropertyClass<'gc> {
+        self.property_class.get()
+    }
 }
 
 // TODO: it would be nice to remove the Option-ness from `scope` field for this
@@ -71,6 +99,14 @@ impl<'gc> ClassBoundMethod<'gc> {
 }
 
 impl<'gc> VTable<'gc> {
+    pub(super) fn downgrade(self) -> WeakVTable<'gc> {
+        WeakVTable(Gc::downgrade(self.0))
+    }
+
+    pub(super) fn cache_key(self) -> usize {
+        Gc::as_ptr(self.0) as usize
+    }
+
     pub fn empty(mc: &Mutation<'gc>) -> Self {
         VTable(Gc::new(mc, VTableData::default()))
     }
@@ -82,24 +118,32 @@ impl<'gc> VTable<'gc> {
         super_class_obj: Option<ClassObject<'gc>>,
         scope: Option<ScopeChain<'gc>>,
         superclass_vtable: Option<Self>,
-        mc: &Mutation<'gc>,
+        context: &mut UpdateContext<'gc>,
     ) -> Result<Self, VTableInitError> {
-        let this = Self::init_vtable(
+        let mut this = Self::init_vtable(
             defining_class_def,
             super_class_obj,
             scope,
             superclass_vtable,
         )?;
-        Ok(VTable(Gc::new(mc, this)))
+        Self::intern_slot_layout(&mut this, context);
+        let table = VTable(Gc::new(context.gc(), this));
+        if let Some(census) = &mut context.avm2.object_census {
+            census.register_vtable(table);
+        }
+        Ok(table)
     }
 
     /// Like `VTable::new`, but also copies properties from the defining class' interfaces.
+    /// A class object may share its definition's immutable trait map when the
+    /// resulting entries match exactly; method bindings and slot caches stay local.
     pub fn new_with_interface_properties(
         defining_class_def: Class<'gc>,
         super_class_obj: Option<ClassObject<'gc>>,
         scope: Option<ScopeChain<'gc>>,
         superclass_vtable: Option<Self>,
-        context: &UpdateContext<'gc>,
+        reusable_traits: Option<Self>,
+        context: &mut UpdateContext<'gc>,
     ) -> Result<Self, VTableInitError> {
         let mut this = Self::init_vtable(
             defining_class_def,
@@ -109,7 +153,46 @@ impl<'gc> VTable<'gc> {
         )?;
         Self::copy_interface_properties(&mut this, defining_class_def, context);
 
-        Ok(VTable(Gc::new(context.gc(), this)))
+        if let Some(source) = reusable_traits {
+            if this.slot_layout == source.0.slot_layout {
+                this.slot_layout = source.0.slot_layout.clone();
+            }
+            if Rc::ptr_eq(&this.resolved_traits, &source.0.resolved_traits)
+                || this
+                    .resolved_traits
+                    .has_same_entries(source.resolved_traits())
+            {
+                this.resolved_traits = source.0.resolved_traits.clone();
+            }
+        }
+
+        if let Some(profile) = &context.avm2.profiler {
+            let inherited = superclass_vtable
+                .is_some_and(|parent| Rc::ptr_eq(&this.resolved_traits, &parent.0.resolved_traits));
+            let entries = if inherited {
+                this.resolved_traits.iter().count()
+            } else {
+                0
+            };
+            profile.borrow_mut().record_vtable(inherited, entries);
+        }
+
+        Self::intern_slot_layout(&mut this, context);
+        let table = VTable(Gc::new(context.gc(), this));
+        if let Some(census) = &mut context.avm2.object_census {
+            census.register_vtable(table);
+        }
+        Ok(table)
+    }
+
+    fn intern_slot_layout(data: &mut VTableData<'gc>, context: &mut UpdateContext<'gc>) {
+        if let Some(layout) = data.slot_layout.take() {
+            let cache = context
+                .avm2
+                .slot_layout_cache
+                .get_or_insert_with(Default::default);
+            data.slot_layout = Some(cache.intern(layout));
+        }
     }
 
     pub fn resolved_traits(self) -> &'gc PropertyMap<'gc, Property> {
@@ -201,6 +284,35 @@ impl<'gc> VTable<'gc> {
         &self.0.slot_table
     }
 
+    pub(super) fn slot_storage_bytes(self) -> usize {
+        self.0.slot_layout.as_ref().map_or(
+            self.slot_count() * std::mem::size_of::<Value<'gc>>(),
+            |layout| layout.bytes,
+        )
+    }
+    pub(super) fn slot_encoding(self, id: usize) -> SlotEncoding {
+        self.0
+            .slot_layout
+            .as_ref()
+            .expect("Packed slot layout missing")
+            .slots[id]
+    }
+    pub(super) fn slot_trace_table(self) -> &'gc [SlotEncoding] {
+        Gc::as_ref(self.0)
+            .slot_layout
+            .as_ref()
+            .map_or(&[], |layout| &layout.traced)
+    }
+    pub(crate) fn slot_layout_metadata(self) -> (usize, Option<(usize, usize)>) {
+        (
+            std::mem::size_of::<Option<Rc<SlotLayout>>>(),
+            self.0
+                .slot_layout
+                .as_ref()
+                .map(|layout| (Rc::as_ptr(layout) as usize, layout.heap_bytes())),
+        )
+    }
+
     pub fn slot_class(self, slot_id: usize) -> Option<PropertyClass<'gc>> {
         self.0
             .slot_table
@@ -280,7 +392,7 @@ impl<'gc> VTable<'gc> {
         // so long-term it's still something we should verify.
         // (and it's far from the only verification check we lack anyway)
 
-        let mut resolved_traits = PropertyMap::new();
+        let mut resolved_traits = Rc::new(PropertyMap::new());
         let mut slot_metadata_table = HashMap::new();
         let mut disp_metadata_table = HashMap::new();
         let mut slot_table = Vec::new();
@@ -294,7 +406,8 @@ impl<'gc> VTable<'gc> {
         let mut force_auto_assign_slots = false;
 
         if let Some(superclass_vtable) = superclass_vtable {
-            resolved_traits = superclass_vtable.resolved_traits().clone();
+            // Inherit the immutable map; detach only if this class changes a binding.
+            resolved_traits = superclass_vtable.0.resolved_traits.clone();
             slot_metadata_table = superclass_vtable.0.slot_metadata_table.clone();
             disp_metadata_table = superclass_vtable.0.disp_metadata_table.clone();
             slot_table.extend_from_slice(&superclass_vtable.0.slot_table);
@@ -309,7 +422,7 @@ impl<'gc> VTable<'gc> {
                     for (local_name, ns, prop) in superclass_vtable.resolved_traits().iter() {
                         if ns.exact_version_match(super_protected_namespace) {
                             let new_name = QName::new(protected_namespace, local_name);
-                            resolved_traits.insert(new_name, *prop);
+                            insert_trait(&mut resolved_traits, new_name, *prop);
                         }
                     }
                 }
@@ -342,21 +455,24 @@ impl<'gc> VTable<'gc> {
                         scope: Lock::new(scope),
                         method: *method,
                     };
-                    match resolved_traits.get(trait_data.name()) {
+                    match resolved_traits.get(trait_data.name()).copied() {
                         Some(Property::Method { disp_id, .. }) => {
                             if let Some(metadata) = trait_data.metadata() {
-                                disp_metadata_table.insert(*disp_id, metadata);
+                                disp_metadata_table.insert(disp_id, metadata);
                             }
 
-                            method_table[*disp_id] = entry;
+                            method_table[disp_id] = entry;
                         }
                         // note: ideally overwriting other property types
                         // should be a VerifyError
                         None => {
                             let disp_id = method_table.len();
                             method_table.push(entry);
-                            resolved_traits
-                                .insert(trait_data.name(), Property::new_method(disp_id));
+                            insert_trait(
+                                &mut resolved_traits,
+                                trait_data.name(),
+                                Property::new_method(disp_id),
+                            );
 
                             if let Some(metadata) = trait_data.metadata() {
                                 disp_metadata_table.insert(disp_id, metadata);
@@ -373,19 +489,26 @@ impl<'gc> VTable<'gc> {
                         scope: Lock::new(scope),
                         method: *method,
                     };
-                    match resolved_traits.get_mut(trait_data.name()) {
+                    match resolved_traits.get(trait_data.name()).copied() {
                         Some(Property::Virtual {
                             get: Some(disp_id), ..
                         }) => {
                             if let Some(metadata) = trait_data.metadata() {
-                                disp_metadata_table.insert(*disp_id, metadata);
+                                disp_metadata_table.insert(disp_id, metadata);
                             }
 
-                            method_table[*disp_id] = entry;
+                            method_table[disp_id] = entry;
                         }
-                        Some(Property::Virtual { get, .. }) => {
+                        Some(Property::Virtual { set, .. }) => {
                             let disp_id = method_table.len();
-                            *get = Some(disp_id);
+                            insert_trait(
+                                &mut resolved_traits,
+                                trait_data.name(),
+                                Property::Virtual {
+                                    get: Some(disp_id),
+                                    set,
+                                },
+                            );
                             method_table.push(entry);
 
                             if let Some(metadata) = trait_data.metadata() {
@@ -395,8 +518,11 @@ impl<'gc> VTable<'gc> {
                         None => {
                             let disp_id = method_table.len();
                             method_table.push(entry);
-                            resolved_traits
-                                .insert(trait_data.name(), Property::new_getter(disp_id));
+                            insert_trait(
+                                &mut resolved_traits,
+                                trait_data.name(),
+                                Property::new_getter(disp_id),
+                            );
 
                             if let Some(metadata) = trait_data.metadata() {
                                 disp_metadata_table.insert(disp_id, metadata);
@@ -413,20 +539,27 @@ impl<'gc> VTable<'gc> {
                         scope: Lock::new(scope),
                         method: *method,
                     };
-                    match resolved_traits.get_mut(trait_data.name()) {
+                    match resolved_traits.get(trait_data.name()).copied() {
                         Some(Property::Virtual {
                             set: Some(disp_id), ..
                         }) => {
                             if let Some(metadata) = trait_data.metadata() {
-                                disp_metadata_table.insert(*disp_id, metadata);
+                                disp_metadata_table.insert(disp_id, metadata);
                             }
 
-                            method_table[*disp_id] = entry;
+                            method_table[disp_id] = entry;
                         }
-                        Some(Property::Virtual { set, .. }) => {
+                        Some(Property::Virtual { get, .. }) => {
                             let disp_id = method_table.len();
                             method_table.push(entry);
-                            *set = Some(disp_id);
+                            insert_trait(
+                                &mut resolved_traits,
+                                trait_data.name(),
+                                Property::Virtual {
+                                    get,
+                                    set: Some(disp_id),
+                                },
+                            );
 
                             if let Some(metadata) = trait_data.metadata() {
                                 disp_metadata_table.insert(disp_id, metadata);
@@ -435,8 +568,11 @@ impl<'gc> VTable<'gc> {
                         None => {
                             let disp_id = method_table.len();
                             method_table.push(entry);
-                            resolved_traits
-                                .insert(trait_data.name(), Property::new_setter(disp_id));
+                            insert_trait(
+                                &mut resolved_traits,
+                                trait_data.name(),
+                                Property::new_setter(disp_id),
+                            );
 
                             if let Some(metadata) = trait_data.metadata() {
                                 disp_metadata_table.insert(disp_id, metadata);
@@ -517,7 +653,7 @@ impl<'gc> VTable<'gc> {
                         _ => unreachable!(),
                     };
 
-                    resolved_traits.insert(trait_data.name(), property);
+                    insert_trait(&mut resolved_traits, trait_data.name(), property);
                 }
             }
         }
@@ -536,6 +672,13 @@ impl<'gc> VTable<'gc> {
             }
         }
 
+        let mut slot_layout = build_layout(&slot_table);
+        if let Some(parent) = superclass_vtable {
+            if slot_layout == parent.0.slot_layout {
+                slot_layout = parent.0.slot_layout.clone();
+            }
+        }
+
         Ok(VTableData {
             scope,
             protected_namespace: defining_class_def.protected_namespace(),
@@ -543,6 +686,7 @@ impl<'gc> VTable<'gc> {
             slot_metadata_table,
             disp_metadata_table,
             slot_table: slot_table.into_boxed_slice(),
+            slot_layout,
             method_table: method_table.into_boxed_slice(),
         })
     }
@@ -563,7 +707,7 @@ impl<'gc> VTable<'gc> {
                 if !interface_name.namespace().is_public() {
                     let public_name = QName::new(internal_ns, interface_name.local_name());
                     if let Some(prop) = this.resolved_traits.get(public_name).copied() {
-                        this.resolved_traits.insert(interface_name, prop);
+                        insert_trait(&mut this.resolved_traits, interface_name, prop);
                     }
                 }
             }
@@ -632,11 +776,228 @@ impl VTableInitError {
     }
 }
 
+/// Do not detach an inherited table when a protected/interface alias is already
+/// installed with the same binding. PropertyMap::insert would leave its key and
+/// namespace bucket order unchanged in this case as well.
+fn insert_trait<'gc>(
+    traits: &mut Rc<PropertyMap<'gc, Property>>,
+    name: QName<'gc>,
+    property: Property,
+) {
+    if traits.get(name).copied() != Some(property) {
+        Rc::make_mut(traits).insert(name, property);
+    }
+}
+
 fn trait_to_default_value<'gc>(trait_data: &Trait<'gc>) -> Value<'gc> {
     match trait_data.kind() {
         TraitKind::Slot { default_value, .. } => *default_value,
         TraitKind::Const { default_value, .. } => *default_value,
         TraitKind::Class { .. } => Value::Null,
         _ => unreachable!(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::avm2::api_version::ApiVersion;
+    use crate::player::PlayerBuilder;
+
+    #[test]
+    fn identical_native_layouts_are_shared_and_boxed_layouts_need_no_allocation() {
+        let player = PlayerBuilder::new().build();
+        player
+            .lock()
+            .unwrap()
+            .mutate_with_update_context(|context| {
+                use crate::avm2::test_utils::slot_class_fixture;
+                let parent = slot_class_fixture(
+                    context,
+                    None,
+                    "LayoutParent",
+                    &[Some("int"), Some("String"), Some("Number")],
+                );
+                let child = slot_class_fixture(context, Some(parent), "LayoutChild", &[]);
+                let unrelated = slot_class_fixture(
+                    context,
+                    None,
+                    "UnrelatedLayoutClass",
+                    &[Some("int"), Some("String"), Some("Number")],
+                );
+                let boxed =
+                    slot_class_fixture(context, None, "BoxedLayout", &[None, Some("Object")]);
+                let parent_metadata = parent.vtable().slot_layout_metadata();
+                assert_eq!(parent_metadata, child.vtable().slot_layout_metadata());
+                assert_eq!(parent_metadata, unrelated.vtable().slot_layout_metadata());
+                assert_eq!(parent_metadata.0, std::mem::size_of::<usize>());
+                assert_eq!(boxed.vtable().slot_layout_metadata().1, None);
+                if cfg!(target_pointer_width = "64")
+                    && std::env::var_os("TRIMUI_DISABLE_TYPED_SLOTS").is_none()
+                {
+                    assert!(parent_metadata.1.is_some());
+                }
+            });
+    }
+
+    #[test]
+    fn empty_subclass_shares_bindings_but_keeps_method_and_slot_caches_local() {
+        let player = PlayerBuilder::new().build();
+        player
+            .lock()
+            .unwrap()
+            .mutate_with_update_context(|context| {
+                let parent = context.avm2.class_defs().display_object;
+                let name = QName::new(
+                    context.avm2.namespaces.public_vm_internal(),
+                    AvmString::new_ascii_static(context.gc(), b"EmptySubclass"),
+                );
+                let child = Class::custom_new(name, Some(parent), None, Box::new([]), context.gc());
+                child
+                    .init_vtable_with_interfaces(context, Box::new([]))
+                    .unwrap();
+                let base = parent.vtable();
+                let derived = child.vtable();
+                assert!(Rc::ptr_eq(
+                    &base.0.resolved_traits,
+                    &derived.0.resolved_traits
+                ));
+                assert_eq!(base.slot_count(), derived.slot_count());
+                assert!(!std::ptr::eq(
+                    base.0.method_table.as_ptr(),
+                    derived.0.method_table.as_ptr()
+                ));
+                if !base.0.slot_table.is_empty() {
+                    assert!(!std::ptr::eq(
+                        base.0.slot_table.as_ptr(),
+                        derived.0.slot_table.as_ptr()
+                    ));
+                }
+            });
+    }
+
+    #[test]
+    fn adding_setter_and_overriding_getter_preserve_parent_dispatch() {
+        let player = PlayerBuilder::new().build();
+        player
+            .lock()
+            .unwrap()
+            .mutate_with_update_context(|context| {
+                let source = context.avm2.class_defs().display_object;
+                let local = AvmString::new_ascii_static(context.gc(), b"x");
+                let getter = source
+                    .traits()
+                    .iter()
+                    .find(|t| {
+                        t.name().local_name() == local
+                            && matches!(t.kind(), TraitKind::Getter { .. })
+                    })
+                    .unwrap()
+                    .clone();
+                let setter = source
+                    .traits()
+                    .iter()
+                    .find(|t| {
+                        t.name().local_name() == local
+                            && matches!(t.kind(), TraitKind::Setter { .. })
+                    })
+                    .unwrap()
+                    .clone();
+                let property_name = getter.name();
+                let base = Class::custom_new(
+                    source.name(),
+                    None,
+                    None,
+                    vec![getter.clone()].into_boxed_slice(),
+                    context.gc(),
+                );
+                base.init_vtable_with_interfaces(context, Box::new([]))
+                    .unwrap();
+                let override_class = Class::custom_new(
+                    source.name(),
+                    Some(base),
+                    None,
+                    vec![getter].into_boxed_slice(),
+                    context.gc(),
+                );
+                override_class
+                    .init_vtable_with_interfaces(context, Box::new([]))
+                    .unwrap();
+                assert!(Rc::ptr_eq(
+                    &base.vtable().0.resolved_traits,
+                    &override_class.vtable().0.resolved_traits
+                ));
+                let child = Class::custom_new(
+                    source.name(),
+                    Some(base),
+                    None,
+                    vec![setter].into_boxed_slice(),
+                    context.gc(),
+                );
+                child
+                    .init_vtable_with_interfaces(context, Box::new([]))
+                    .unwrap();
+                assert_eq!(
+                    base.vtable().resolved_traits().get(property_name),
+                    Some(&Property::new_getter(0))
+                );
+                assert_eq!(
+                    child.vtable().resolved_traits().get(property_name),
+                    Some(&Property::Virtual {
+                        get: Some(0),
+                        set: Some(1)
+                    })
+                );
+                assert!(!Rc::ptr_eq(
+                    &base.vtable().0.resolved_traits,
+                    &child.vtable().0.resolved_traits
+                ));
+                assert_eq!(base.vtable().0.method_table.len(), 1);
+                assert_eq!(child.vtable().0.method_table.len(), 2);
+            });
+    }
+
+    #[test]
+    fn accessor_changes_and_interface_aliases_do_not_mutate_inherited_bindings() {
+        let player = PlayerBuilder::new().build();
+        player
+            .lock()
+            .unwrap()
+            .mutate_with_update_context(|context| {
+                let ns = context.avm2.namespaces.public_vm_internal();
+                let local = AvmString::new_ascii_static(context.gc(), b"value");
+                let name = QName::new(ns, local);
+                let alias_ns = Namespace::package(
+                    AvmString::new_ascii_static(context.gc(), b"interface"),
+                    ApiVersion::SWF_16,
+                    &mut context.strings,
+                );
+                let mut base = Rc::new(PropertyMap::new());
+                insert_trait(&mut base, name, Property::new_getter(3));
+                let mut child = base.clone();
+                insert_trait(&mut child, name, Property::new_getter(3));
+                assert!(Rc::ptr_eq(&base, &child));
+                insert_trait(
+                    &mut child,
+                    name,
+                    Property::Virtual {
+                        get: Some(3),
+                        set: Some(4),
+                    },
+                );
+                assert!(!Rc::ptr_eq(&base, &child));
+                assert_eq!(base.get(name), Some(&Property::new_getter(3)));
+                let alias = QName::new(alias_ns, local);
+                insert_trait(&mut child, alias, Property::new_method(5));
+                assert_eq!(base.get(alias), None);
+                assert_eq!(child.get(alias), Some(&Property::new_method(5)));
+                assert_eq!(
+                    child.get(name),
+                    Some(&Property::Virtual {
+                        get: Some(3),
+                        set: Some(4)
+                    })
+                );
+            });
     }
 }

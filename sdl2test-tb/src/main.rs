@@ -26,6 +26,7 @@ mod keycodes;
 mod trace;
 mod custom_event;
 mod gl_backend;
+mod memory;
 mod ui_backend;
 use custom_event::RuffleEvent;
 use gl_backend::GlRenderBackend;
@@ -173,6 +174,10 @@ struct Opt {
     #[clap(long = "no-audio", action)]
     no_audio: bool,
 
+    /// Override script timeout in seconds (otherwise use SWF ScriptLimits, then 15).
+    #[clap(long = "script-timeout", value_parser = clap::value_parser!(u64).range(1..))]
+    script_timeout: Option<u64>,
+
 }
 
 
@@ -188,6 +193,17 @@ async fn main() -> Result<(), String> {
         env_logger::Env::default().default_filter_or("info"),
     )
     .init();
+
+    // Ruffle's core reports script and rendering errors through tracing.
+    // Set its subscriber separately so env_logger continues to own log events.
+    let subscriber = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env()
+            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")))
+        .with_ansi(false)
+        .with_writer(std::io::stderr)
+        .finish();
+    tracing::subscriber::set_global_default(subscriber)
+        .map_err(|error| format!("Unable to initialize core logging: {error}"))?;
 
     let opt: Opt = Opt::parse();
     let swf_path = opt.swf.canonicalize().unwrap_or_else(|_| opt.swf.clone());
@@ -205,6 +221,16 @@ async fn main() -> Result<(), String> {
     });
 
 	let mut last_frame_time = Instant::now();
+    let profile_frames = std::env::var_os("TRIMUI_PROFILE_FRAME").is_some();
+    let profile_scene = std::env::var_os("TRIMUI_PROFILE_SCENE").is_some();
+    let mut memory_maintenance = memory::MemoryMaintenance::new(profile_frames);
+    let mut frame_profile = [0.0_f64; 3];
+    let mut profiled_frames = 0_u64;
+    let mut last_profiled_loop_frame = 0_u64;
+    let mut profiled_loops = 0_u64;
+    let mut loop_max_ms = 0.0_f64;
+    let mut slow_loops = 0_u64;
+    let mut profiled_movie_count = 0_usize;
 
     let sdl_context = sdl2::init()?;
     
@@ -277,6 +303,9 @@ async fn main() -> Result<(), String> {
         let ui_backend = SdlUiBackend::new();
         let cjk_font_names = ui_backend.cjk_font_names();
 		let mut builder = PlayerBuilder::new().with_ui(ui_backend);
+        if let Some(seconds) = opt.script_timeout {
+            builder = builder.with_max_execution_duration(Duration::from_secs(seconds));
+        }
 
 		if opt.no_audio {
 		    log::warn!("Audio disabled by --no-audio; using NullAudioBackend");
@@ -364,6 +393,7 @@ async fn main() -> Result<(), String> {
     //let cr = cursor_renderer.unwrap();
     
     'running: loop {
+        let loop_started = profile_frames.then(Instant::now);
 		let mut needs_redraw = false;
 
         //if let Some(event) = event_pump.poll_event() {
@@ -699,10 +729,14 @@ async fn main() -> Result<(), String> {
             }
         }
 
+        if profile_frames {
+            frame_profile[0] += tick_time.elapsed().as_secs_f64() * 1000.0;
+        }
         if needs_redraw {
             if let Some(player) = playerbox.as_ref() {
                 if let Ok(mut player) = player.player.lock() {
 
+                    let render_started = profile_frames.then(Instant::now);
                     if use_mouse
                     {
                         //log::info!("render_mouse mouse_x: {}, mouse_y:{}", mouse_x, mouse_y);
@@ -713,8 +747,67 @@ async fn main() -> Result<(), String> {
                         player.render();
                     }
 
-					unsafe {display_output_tb();}
+                    if let Some(started) = render_started {
+                        frame_profile[1] += started.elapsed().as_secs_f64() * 1000.0;
+                    }
+                    let swap_started = profile_frames.then(Instant::now);
+                    unsafe {display_output_tb();}
+                    if let Some(started) = swap_started {
+                        frame_profile[2] += started.elapsed().as_secs_f64() * 1000.0;
+                        profiled_frames += 1;
+                        if profiled_frames % 60 == 0 {
+                            player.mutate_with_update_context(|context| {
+                                let metrics = context.gc().metrics();
+                                let movies: Vec<_> = context.library.known_movies().collect();
+                                let movie_bytes: usize = movies.iter().map(|movie| movie.data().len()).sum();
+                                let mut payloads = std::collections::HashSet::new();
+                                let unique_movie_bytes: usize = movies.iter().filter(|movie| {
+                                    payloads.insert(movie.data().as_ptr())
+                                }).map(|movie| movie.data().len()).sum();
+                                let characters: usize = movies.iter().filter_map(|movie| {
+                                    context.library.library_for_movie(movie.clone())
+                                }).map(|library| library.characters().len()).sum();
+                                eprintln!("MEMORYPROFILE frames={} gc_MiB={:.3} external_MiB={:.3} movies={} movie_MiB={:.3} characters={} movie_unique_MiB={:.3}",
+                                    profiled_frames, metrics.total_gc_allocation() as f64 / 1048576.0,
+                                    metrics.total_external_allocation() as f64 / 1048576.0,
+                                    movies.len(), movie_bytes as f64 / 1048576.0, characters,
+                                    unique_movie_bytes as f64 / 1048576.0);
+                                if movies.len() != profiled_movie_count {
+                                    profiled_movie_count = movies.len();
+                                    let mut urls = std::collections::BTreeMap::new();
+                                    for movie in &movies {
+                                        *urls.entry(movie.url()).or_insert(0_usize) += 1;
+                                    }
+                                    for (url, instances) in urls {
+                                        eprintln!("MOVIEPROFILE frames={} instances={} url={:?}", profiled_frames, instances, url);
+                                    }
+                                }
+                            });
+                            eprintln!("FRAMEPROFILE frames={} tick_ms={:.3} render_ms={:.3} swap_ms={:.3}",
+                                profiled_frames, frame_profile[0], frame_profile[1], frame_profile[2]);
+                            if profile_scene && profiled_frames % 300 == 0 {
+                                eprintln!("SCENEPROFILE frames={}", profiled_frames);
+                                player.log_scene_profile();
+                            }
+                        }
+                    }
                 }
+            }
+        }
+
+        memory_maintenance.poll();
+        if let Some(started) = loop_started {
+            let loop_ms = started.elapsed().as_secs_f64() * 1000.0;
+            profiled_loops += 1;
+            loop_max_ms = loop_max_ms.max(loop_ms);
+            slow_loops += u64::from(loop_ms >= 100.0);
+            if profiled_frames != last_profiled_loop_frame && profiled_frames % 60 == 0 {
+                eprintln!("LOOPPROFILE frames={} loops={} max_ms={:.3} over_100ms={}",
+                    profiled_frames, profiled_loops, loop_max_ms, slow_loops);
+                last_profiled_loop_frame = profiled_frames;
+                profiled_loops = 0;
+                loop_max_ms = 0.0;
+                slow_loops = 0;
             }
         }
 
@@ -739,4 +832,42 @@ async fn main() -> Result<(), String> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod script_timeout_tests {
+    use super::Opt;
+    use clap::Parser;
+
+    #[test]
+    fn distinguishes_omitted_timeout_from_explicit_default() {
+        assert_eq!(
+            Opt::try_parse_from(["sdl2test-tb", "game.swf"])
+                .unwrap()
+                .script_timeout,
+            None
+        );
+        assert_eq!(
+            Opt::try_parse_from(["sdl2test-tb", "game.swf", "--script-timeout", "15"])
+                .unwrap()
+                .script_timeout,
+            Some(15)
+        );
+        assert_eq!(
+            Opt::try_parse_from(["sdl2test-tb", "game.swf", "--script-timeout", "120"])
+                .unwrap()
+                .script_timeout,
+            Some(120)
+        );
+    }
+
+    #[test]
+    fn rejects_zero_and_invalid_timeout() {
+        for value in ["0", "-1", "invalid"] {
+            assert!(
+                Opt::try_parse_from(["sdl2test-tb", "game.swf", "--script-timeout", value])
+                    .is_err()
+            );
+        }
+    }
 }

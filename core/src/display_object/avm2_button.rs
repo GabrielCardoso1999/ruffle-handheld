@@ -372,7 +372,7 @@ impl<'gc> Avm2Button<'gc> {
         }
 
         if is_cur_state && let Some(child) = child {
-            child.run_frame_scripts(context);
+            child.run_frame_scripts_if_needed(context);
             // FIXME is this correct?
             broadcast_frame_exited(context);
         }
@@ -445,7 +445,7 @@ impl<'gc> TDisplayObject<'gc> for Avm2Button<'gc> {
 
     fn construct_frame(self, context: &mut UpdateContext<'gc>) {
         for state in self.all_state_children(false) {
-            state.construct_frame(context);
+            state.construct_frame_if_needed(context);
         }
 
         let needs_avm2_construction = self.0.object.get().is_none();
@@ -531,7 +531,7 @@ impl<'gc> TDisplayObject<'gc> for Avm2Button<'gc> {
                     stage.construct_frame(context);
                     broadcast_frame_constructed(context);
                     self.set_state(context, ButtonState::Up);
-                    stage.run_frame_scripts(context);
+                    stage.run_frame_scripts_if_needed(context);
                     broadcast_frame_exited(context);
                 }
 
@@ -562,7 +562,7 @@ impl<'gc> TDisplayObject<'gc> for Avm2Button<'gc> {
 
     fn run_frame_scripts(self, context: &mut UpdateContext<'gc>) {
         for state in self.all_state_children(self.0.weird_framescript_order.take()) {
-            state.run_frame_scripts(context);
+            state.run_frame_scripts_if_needed(context);
         }
     }
 

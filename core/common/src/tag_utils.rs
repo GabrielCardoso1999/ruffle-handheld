@@ -3,6 +3,7 @@ use crate::sandbox::SandboxType;
 use gc_arena::Collect;
 use std::fmt::{Debug, Formatter};
 use std::sync::Arc;
+use swf::extensions::ReadSwfExt;
 use swf::{Fixed8, HeaderExt, Rectangle, Twips};
 use url::Url;
 
@@ -17,7 +18,7 @@ pub struct SwfMovie {
     header: HeaderExt,
 
     /// Uncompressed SWF data.
-    data: Vec<u8>,
+    data: Arc<Vec<u8>>,
 
     /// The URL the SWF was downloaded from.
     url: String,
@@ -60,7 +61,7 @@ impl SwfMovie {
         let sandbox_type = SandboxType::infer(url.as_str(), &header);
         Self {
             header,
-            data: vec![],
+            data: Arc::new(vec![]),
             url,
             loader_url,
             parameters: Vec::new(),
@@ -89,7 +90,7 @@ impl SwfMovie {
         Self {
             header,
             compressed_len,
-            data: Vec::new(),
+            data: Arc::new(Vec::new()),
             url,
             loader_url,
             parameters: Vec::new(),
@@ -115,7 +116,7 @@ impl SwfMovie {
         Self {
             header,
             compressed_len: compressed_data.len(),
-            data: compressed_data,
+            data: Arc::new(compressed_data),
             url,
             loader_url,
             parameters: Vec::new(),
@@ -138,7 +139,7 @@ impl SwfMovie {
         let sandbox_type = SandboxType::infer(movie_url.as_str(), &header);
         Self {
             header,
-            data: vec![],
+            data: Arc::new(vec![]),
             url: movie_url,
             loader_url: None,
             parameters: Vec::new(),
@@ -162,7 +163,7 @@ impl SwfMovie {
         let sandbox_type = SandboxType::infer(url.as_str(), &swf_buf.header);
         let mut movie = Self {
             header: swf_buf.header,
-            data: swf_buf.data,
+            data: Arc::new(swf_buf.data),
             url,
             loader_url,
             parameters: Vec::new(),
@@ -182,7 +183,7 @@ impl SwfMovie {
         let sandbox_type = SandboxType::infer(url.as_str(), &header);
         let mut movie = Self {
             header,
-            data: vec![],
+            data: Arc::new(vec![]),
             url,
             loader_url: None,
             parameters: Vec::new(),
@@ -223,6 +224,42 @@ impl SwfMovie {
 
     pub fn data(&self) -> &[u8] {
         &self.data
+    }
+
+    /// Immutable payload storage, independent of URL, sandbox and VM metadata.
+    pub fn shared_data(&self) -> Arc<Vec<u8>> {
+        self.data.clone()
+    }
+
+    /// Share only byte-identical payloads; hashes alone are not sufficient.
+    pub fn reuse_shared_data(&mut self, data: &Arc<Vec<u8>>) -> bool {
+        if self.data.as_slice() != data.as_slice() {
+            return false;
+        }
+        self.data = data.clone();
+        true
+    }
+
+    /// The root timeline's ScriptLimits timeout, if it declares a positive value.
+    /// Scan tag headers without decoding assets or entering nested sprites.
+    pub fn script_timeout_seconds(&self) -> Option<u16> {
+        let mut reader = SwfStream::new(self.data(), self.version());
+        while !reader.get_ref().is_empty() {
+            let (code, length) = reader.read_tag_code_and_length().ok()?;
+            let remaining = reader.get_ref();
+            let body = remaining.get(..length)?;
+            *reader.get_mut() = &remaining[length..];
+            if code == swf::TagCode::End as u16 {
+                break;
+            }
+            if code == swf::TagCode::ScriptLimits as u16 {
+                let mut limits = SwfStream::new(body, self.version());
+                let _max_recursion_depth = limits.read_u16().ok()?;
+                let seconds = limits.read_u16().ok()?;
+                return (seconds > 0).then_some(seconds);
+            }
+        }
+        None
     }
 
     /// Returns the suggested string encoding for the given SWF version.

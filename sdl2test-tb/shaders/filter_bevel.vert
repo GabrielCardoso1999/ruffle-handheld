@@ -14,6 +14,6 @@ void main() {
     frag_source_uv = source_uv;
     frag_blur_uv_left = blur_uv_left;
     frag_blur_uv_right = blur_uv_right;
+    // Offscreen surfaces and texture UVs both use the same Y direction.
     gl_Position = vec4(position * 2.0 - 1.0, 0.0, 1.0);
-    gl_Position.y = 1.0 - gl_Position.y;
 }

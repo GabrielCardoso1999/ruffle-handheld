@@ -217,6 +217,7 @@ impl<'gc> ClassObject<'gc> {
             self.superclass_object(),
             Some(self.instance_scope()),
             self.superclass_object().map(|cls| cls.instance_vtable()),
+            Some(class.vtable()),
             activation.context,
         );
         // If the vtable weren't valid, creation of the `Class` would have
@@ -256,7 +257,7 @@ impl<'gc> ClassObject<'gc> {
             Some(class_classobject),
             Some(self.class_scope()),
             Some(class_classobject.instance_vtable()),
-            activation.gc(),
+            activation.context,
         );
         // If the vtable weren't valid, creation of the `Class` would have
         // thrown an error.
@@ -363,6 +364,11 @@ impl<'gc> ClassObject<'gc> {
         activation: &mut Activation<'_, 'gc>,
     ) -> Result<Value<'gc>, Error<'gc>> {
         let scope = self.0.instance_scope.get();
+        if activation.context.avm2.object_census.is_some() {
+            if let Some(object) = receiver.as_object() {
+                activation.context.avm2.profile_object(object);
+            }
+        }
         let method = self.init_method();
 
         if let Some(method) = method {

@@ -620,7 +620,7 @@ impl<'gc> Script<'gc> {
             Some(object_class),
             Some(scope),
             Some(object_class.instance_vtable()),
-            mc,
+            activation.context,
         );
         // If the vtable weren't valid, `global_scope::create_class` would have
         // thrown an error.

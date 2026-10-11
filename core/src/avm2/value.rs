@@ -939,7 +939,18 @@ impl<'gc> Value<'gc> {
     ) -> Result<Value<'gc>, Error<'gc>> {
         let vtable = self.vtable(activation);
 
-        match vtable.get_trait(multiname) {
+        self.get_property_with_binding(multiname, vtable, vtable.get_trait(multiname), activation)
+    }
+
+    /// Execute a resolved binding, preserving the ordinary property semantics.
+    pub(crate) fn get_property_with_binding(
+        &self,
+        multiname: &Multiname<'gc>,
+        vtable: VTable<'gc>,
+        binding: Option<Property>,
+        activation: &mut Activation<'_, 'gc>,
+    ) -> Result<Value<'gc>, Error<'gc>> {
+        match binding {
             Some(Property::Slot { slot_id }) | Some(Property::ConstSlot { slot_id }) => {
                 // Only objects can have slots
                 let object = self.as_object().unwrap();
@@ -966,7 +977,7 @@ impl<'gc> Value<'gc> {
 
                     // TODO: Bound methods should be cached on the Method in a
                     // WeakKeyHashMap<Value, FunctionObject>, not on the Object
-                    object.install_bound_method(activation.gc(), disp_id, bound_method);
+                    activation.install_bound_method(object, disp_id, bound_method);
 
                     Ok(bound_method.into())
                 } else {
@@ -1051,7 +1062,18 @@ impl<'gc> Value<'gc> {
     ) -> Result<(), Error<'gc>> {
         let vtable = self.vtable(activation);
 
-        match vtable.get_trait(multiname) {
+        self.set_property_with_binding(multiname, value, vtable.get_trait(multiname), activation)
+    }
+
+    /// Execute a resolved binding, preserving the ordinary property semantics.
+    pub(crate) fn set_property_with_binding(
+        &self,
+        multiname: &Multiname<'gc>,
+        value: Value<'gc>,
+        binding: Option<Property>,
+        activation: &mut Activation<'_, 'gc>,
+    ) -> Result<(), Error<'gc>> {
+        match binding {
             Some(Property::Slot { slot_id }) => {
                 // Only objects can have slots
                 let object = self.as_object().unwrap();
@@ -1193,7 +1215,23 @@ impl<'gc> Value<'gc> {
     ) -> Result<Value<'gc>, Error<'gc>> {
         let vtable = self.vtable(activation);
 
-        match vtable.get_trait(multiname) {
+        self.call_property_with_binding(
+            multiname,
+            arguments,
+            vtable.get_trait(multiname),
+            activation,
+        )
+    }
+
+    /// Execute a resolved binding, preserving the ordinary property semantics.
+    pub(crate) fn call_property_with_binding(
+        &self,
+        multiname: &Multiname<'gc>,
+        arguments: FunctionArgs<'_, 'gc>,
+        binding: Option<Property>,
+        activation: &mut Activation<'_, 'gc>,
+    ) -> Result<Value<'gc>, Error<'gc>> {
+        match binding {
             Some(Property::Slot { slot_id }) | Some(Property::ConstSlot { slot_id }) => {
                 // Only objects can have slots
                 let object = self.as_object().unwrap();
@@ -1308,7 +1346,7 @@ impl<'gc> Value<'gc> {
         // TODO: Bound methods should be cached on the Method in a
         // WeakKeyHashMap<Value, FunctionObject>, not on the Object
         if let Some(object) = self.as_object() {
-            object.install_bound_method(activation.gc(), id, bound_method);
+            activation.install_bound_method(object, id, bound_method);
         }
 
         bound_method.call(activation, *self, arguments)

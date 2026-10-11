@@ -11,7 +11,7 @@
 //! runs in one phase, with timeline operations executing with all phases
 //! inline in the order that clips were originally created.
 
-use crate::avm2::{Avm2, EventObject};
+use crate::avm2::{Avm2, EventObject, TimelineProfilePhase};
 use crate::context::UpdateContext;
 use crate::display_object::{DisplayObject, MovieClip, TDisplayObject};
 use crate::loader::LoadManager;
@@ -85,16 +85,16 @@ pub fn run_all_phases_avm2(context: &mut UpdateContext<'_>) {
 
     *context.frame_phase = FramePhase::Construct;
     OrphanManager::each_orphan_obj(context, |orphan, context| {
-        orphan.construct_frame(context);
+        orphan.construct_frame_if_needed(context);
     });
     stage.construct_frame(context);
     broadcast_frame_constructed(context);
 
     *context.frame_phase = FramePhase::FrameScripts;
     OrphanManager::each_orphan_obj(context, |orphan, context| {
-        orphan.run_frame_scripts(context);
+        orphan.run_frame_scripts_if_needed(context);
     });
-    stage.run_frame_scripts(context);
+    stage.run_frame_scripts_if_needed(context);
     run_frame_script_cleanup(context);
 
     *context.frame_phase = FramePhase::Exit;
@@ -140,32 +140,42 @@ pub fn run_inner_goto_frame<'gc>(
 
     // Note - we do *not* call `enter_frame` or dispatch an `enterFrame` event
 
+    let construct_profile = context.avm2.profile_timeline(TimelineProfilePhase::Construct);
     *context.frame_phase = FramePhase::Construct;
     OrphanManager::each_orphan_obj(context, |orphan, context| {
-        orphan.construct_frame(context);
+        orphan.construct_frame_if_needed(context);
     });
     stage.construct_frame(context);
+    drop(construct_profile);
+    let broadcast_profile = context.avm2.profile_timeline(TimelineProfilePhase::Broadcast);
     broadcast_frame_constructed(context);
+    drop(broadcast_profile);
 
+    let script_profile = context.avm2.profile_timeline(TimelineProfilePhase::Scripts);
     *context.frame_phase = FramePhase::FrameScripts;
-    stage.run_frame_scripts(context);
+    stage.run_frame_scripts_if_needed(context);
     OrphanManager::each_orphan_obj(context, |orphan, context| {
-        orphan.run_frame_scripts(context);
+        orphan.run_frame_scripts_if_needed(context);
     });
 
     for child in removed_frame_scripts {
-        child.run_frame_scripts(context);
+        child.run_frame_scripts_if_needed(context);
     }
 
+    drop(script_profile);
+    let broadcast_profile = context.avm2.profile_timeline(TimelineProfilePhase::Broadcast);
     *context.frame_phase = FramePhase::Exit;
     broadcast_frame_exited(context);
+    drop(broadcast_profile);
 
     // We cannot easily remove dead `GcWeak` instances from the orphan list
     // inside `each_orphan_movie`, since the callback may modify the orphan list.
     // Instead, we do one cleanup at the end of the frame.
     // This performs special handling of clips which became orphaned as
     // a result of a RemoveObject tag - see `cleanup_dead_orphans` for details.
+    let cleanup_profile = context.avm2.profile_timeline(TimelineProfilePhase::Cleanup);
     context.orphan_manager.cleanup_dead_orphans(context.gc());
+    drop(cleanup_profile);
 
     *context.frame_phase = old_phase;
 }
@@ -221,7 +231,7 @@ pub fn catchup_display_object_to_frame<'gc>(
         }
         FramePhase::Construct | FramePhase::FrameScripts | FramePhase::Exit | FramePhase::Idle => {
             dobj.enter_frame(context);
-            dobj.construct_frame(context);
+            dobj.construct_frame_if_needed(context);
         }
     }
 }

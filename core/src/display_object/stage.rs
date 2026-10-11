@@ -854,7 +854,7 @@ impl<'gc> TDisplayObject<'gc> for Stage<'gc> {
 
     fn construct_frame(self, context: &mut UpdateContext<'gc>) {
         for child in self.iter_render_list() {
-            child.construct_frame(context);
+            child.construct_frame_if_needed(context);
         }
     }
 
@@ -895,6 +895,7 @@ impl<'gc> TDisplayObjectContainer<'gc> for Stage<'gc> {
     }
 
     fn raw_container_mut(&self, gc_context: &Mutation<'gc>) -> RefMut<'_, ChildContainer<'gc>> {
+        self.invalidate_frame_script_work();
         unlock!(Gc::write(gc_context, self.0), StageData, child).borrow_mut()
     }
 }

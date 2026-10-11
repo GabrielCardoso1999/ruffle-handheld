@@ -196,6 +196,11 @@ pub fn exec<'gc>(
     activation: &mut Activation<'_, 'gc>,
     callee: Option<FunctionObject<'gc>>,
 ) -> Result<Value<'gc>, Error<'gc>> {
+    let kind = match method.method_kind() {
+        MethodKind::Native { .. } => super::profile::Kind::Native,
+        MethodKind::Bytecode { .. } => super::profile::Kind::Bytecode,
+    };
+    let _profile = super::profile::Profiler::method(&activation.context.avm2.profiler, method, kind);
     let mc = activation.gc();
 
     let caller_dxns = activation.default_xml_namespace();
@@ -224,6 +229,10 @@ pub fn exec<'gc>(
             }
 
             let arguments = activation.resolve_parameters(method, arguments, signature)?;
+            if let Some(profile) = &activation.context.avm2.profiler {
+                profile.borrow_mut().record_native_arguments(arguments.len(), arguments.spilled());
+            }
+
 
             #[cfg(feature = "tracy_avm")]
             let _span = {
@@ -248,7 +257,10 @@ pub fn exec<'gc>(
             // This used to be a one step called Activation::from_method,
             // but avoiding moving an Activation around helps perf
             let mut activation = Activation::from_nothing(activation.context);
-            if let Err(e) = activation.init_from_method(
+            let prepare_profile = super::profile::Profiler::method(
+                &activation.context.avm2.profiler, method, super::profile::Kind::Prepare,
+            );
+            let initialized = activation.init_from_method(
                 method,
                 scope,
                 receiver,
@@ -257,7 +269,9 @@ pub fn exec<'gc>(
                 bound_superclass,
                 callee,
                 caller_dxns,
-            ) {
+            );
+            drop(prepare_profile);
+            if let Err(e) = initialized {
                 // If an error is thrown during verification or argument coercion,
                 // we still need to call cleanup to dispose of the stack frame
                 activation.cleanup();

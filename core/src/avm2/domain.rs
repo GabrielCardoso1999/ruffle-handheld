@@ -231,6 +231,12 @@ impl<'gc> Domain<'gc> {
         None
     }
 
+    /// Inspect an existing class definition without loading scripts, resolving
+    /// parameterized types, or changing a lazy property type.
+    pub(super) fn peek_class(self, multiname: &Multiname<'gc>) -> Option<Class<'gc>> {
+        self.get_class_inner(multiname)
+    }
+
     pub fn get_class(
         self,
         context: &mut UpdateContext<'gc>,

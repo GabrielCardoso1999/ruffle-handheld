@@ -29,6 +29,7 @@ use crate::string::{AvmAtom, AvmString, HasStringContext, StringContext};
 use crate::tag_utils::SwfMovie;
 use gc_arena::Gc;
 use ruffle_macros::istr;
+use smallvec::SmallVec;
 use std::cell::Cell;
 use std::cmp::{Ordering, min};
 use std::sync::Arc;
@@ -202,6 +203,83 @@ impl<'a, 'gc> Activation<'a, 'gc> {
         }
     }
 
+    /// Install a closure while optionally recording cache growth, without
+    /// retaining its receiver or the closure in the diagnostic data.
+    pub(crate) fn install_bound_method(
+        &mut self,
+        object: Object<'gc>,
+        disp_id: usize,
+        method: FunctionObject<'gc>,
+    ) {
+        let before = self
+            .context
+            .avm2
+            .profiler
+            .as_ref()
+            .map(|_| object.base().bound_method_cache_stats());
+        object.install_bound_method(self.gc(), disp_id, method);
+        if let (Some(profile), Some(before)) = (&self.context.avm2.profiler, before) {
+            let after = object.base().bound_method_cache_stats();
+            profile
+                .borrow_mut()
+                .record_bound_cache_growth(before, after);
+        }
+    }
+
+    fn cached_binding(
+        &mut self,
+        receiver: Value<'gc>,
+        name: Gc<'gc, Multiname<'gc>>,
+        access: super::property_cache::Access,
+    ) -> (
+        super::vtable::VTable<'gc>,
+        Option<super::property::Property>,
+    ) {
+        let vtable = receiver.vtable(self);
+        let (binding, outcome) = self.avm2().property_cache.resolve(name, vtable);
+        if let Some(profile) = &self.context.avm2.profiler {
+            profile.borrow_mut().record_property_cache(
+                access,
+                outcome,
+                self.context.avm2.property_cache.allocated_bytes(),
+            );
+        }
+        (vtable, binding)
+    }
+
+    pub(crate) fn get_property_cached(
+        &mut self,
+        receiver: Value<'gc>,
+        name: Gc<'gc, Multiname<'gc>>,
+    ) -> Result<Value<'gc>, Error<'gc>> {
+        let receiver = receiver.null_check(self, Some(&name))?;
+        let (vtable, binding) =
+            self.cached_binding(receiver, name, super::property_cache::Access::Get);
+        receiver.get_property_with_binding(&name, vtable, binding, self)
+    }
+
+    pub(crate) fn set_property_cached(
+        &mut self,
+        receiver: Value<'gc>,
+        name: Gc<'gc, Multiname<'gc>>,
+        value: Value<'gc>,
+    ) -> Result<(), Error<'gc>> {
+        let receiver = receiver.null_check(self, Some(&name))?;
+        let (_, binding) = self.cached_binding(receiver, name, super::property_cache::Access::Set);
+        receiver.set_property_with_binding(&name, value, binding, self)
+    }
+
+    pub(crate) fn call_property_cached(
+        &mut self,
+        receiver: Value<'gc>,
+        name: Gc<'gc, Multiname<'gc>>,
+        args: FunctionArgs<'_, 'gc>,
+    ) -> Result<Value<'gc>, Error<'gc>> {
+        let receiver = receiver.null_check(self, Some(&name))?;
+        let (_, binding) = self.cached_binding(receiver, name, super::property_cache::Access::Call);
+        receiver.call_property_with_binding(&name, args, binding, self)
+    }
+
     /// Statically resolve all of the parameters for a native method.
     ///
     /// This function makes no attempt to enforce a given method's parameter
@@ -214,8 +292,8 @@ impl<'a, 'gc> Activation<'a, 'gc> {
         method: Method<'gc>,
         user_arguments: FunctionArgs<'_, 'gc>,
         signature: &[ResolvedParamConfig<'gc>],
-    ) -> Result<Vec<Value<'gc>>, Error<'gc>> {
-        let mut arguments_list = Vec::new();
+    ) -> Result<SmallVec<[Value<'gc>; 4]>, Error<'gc>> {
+        let mut arguments_list = SmallVec::with_capacity(user_arguments.len().max(signature.len()));
         for (arg, param_config) in user_arguments.iter().zip(signature.iter()) {
             let coerced_arg = if let Some(param_class) = param_config.param_type {
                 arg.coerce_to_type(self, param_class)?
@@ -228,9 +306,11 @@ impl<'a, 'gc> Activation<'a, 'gc> {
 
         match user_arguments.len().cmp(&signature.len()) {
             Ordering::Greater => {
-                let user_arguments = &user_arguments.to_slice();
-                // Variadic parameters exist, just push them into the list
-                arguments_list.extend_from_slice(&user_arguments[signature.len()..])
+                // Copy only the extra values; converting Cell arguments to a
+                // slice would allocate and copy all arguments a second time.
+                for i in signature.len()..user_arguments.len() {
+                    arguments_list.push(user_arguments.get_at(i));
+                }
             }
             Ordering::Less => {
                 // Apply remaining default parameters
@@ -266,40 +346,19 @@ impl<'a, 'gc> Activation<'a, 'gc> {
         user_arguments: FunctionArgs<'_, 'gc>,
         callee: Option<FunctionObject<'gc>>,
     ) -> ArrayObject<'gc> {
-        let mut all_arguments = Vec::new();
-
-        // Unfortunately we need to allocate now: we need to put all the
-        // arguments we just processed into a Vec, so `arguments` or `rest`
-        // can put them into an ArrayObject. The missing argument check
-        // in `init_from_method` ensures that we have at least `signature.len()`
-        // arguments on the stack right now.
-        for i in 0..signature.len() {
-            let arg = self.stack.peek(signature.len() - i - 1);
-            all_arguments.push(arg);
-        }
-
-        // We put all the non-variadic arguments into the Vec, but there
-        // could have been more passed to the function. Add them now.
-        for i in signature.len()..user_arguments.len() {
-            let arg = user_arguments.get_at(i);
-            all_arguments.push(arg);
-        }
-
-        let args_array = if method.method().flags.contains(AbcMethodFlags::NEED_REST) {
-            if let Some(rest_args) = all_arguments.get(signature.len()..) {
-                ArrayStorage::from_args(rest_args)
-            } else {
-                ArrayStorage::new(0)
-            }
-        } else if method
-            .method()
-            .flags
-            .contains(AbcMethodFlags::NEED_ARGUMENTS)
-        {
-            ArrayStorage::from_args(&all_arguments[..user_arguments.len()])
-        } else {
-            unreachable!();
-        };
+        // Build the final array directly instead of a temporary argument Vec.
+        // `arguments` includes coerced declared parameters, but excludes missing
+        // optional parameters. `rest` includes only uncoerced extra arguments.
+        let rest = method.method().flags.contains(AbcMethodFlags::NEED_REST);
+        assert!(
+            rest || method
+                .method()
+                .flags
+                .contains(AbcMethodFlags::NEED_ARGUMENTS)
+        );
+        let args_array = varargs_storage(user_arguments, signature.len(), rest, |i| {
+            self.stack.peek(signature.len() - i - 1)
+        });
 
         let args_object = ArrayObject::from_storage(self.context, args_array);
 
@@ -943,7 +1002,7 @@ impl<'a, 'gc> Activation<'a, 'gc> {
         *self.context.actions_since_timeout_check += 1;
         if *self.context.actions_since_timeout_check >= 10000 {
             *self.context.actions_since_timeout_check = 0;
-            if self.context.update_start.elapsed() >= self.context.max_execution_duration {
+            if self.context.update_start.elapsed() >= *self.context.max_execution_duration {
                 return Err(
                     "A script in this movie has taken too long to execute and has been terminated."
                         .into(),
@@ -1098,6 +1157,8 @@ impl<'a, 'gc> Activation<'a, 'gc> {
 
         let receiver = self.pop_stack().null_check(self, None)?;
 
+        let _profile =
+            super::profile::Profiler::fast_native(&self.context.avm2.profiler, method as usize);
         let value = method(self, receiver, args).expect("FastCall methods should not return Err");
 
         if push_return_value {
@@ -1113,10 +1174,14 @@ impl<'a, 'gc> Activation<'a, 'gc> {
         arg_count: u32,
     ) -> Result<(), Error<'gc>> {
         let args = self.get_args(arg_count);
-        let multiname = multiname.fill_with_runtime_params(self)?;
-        let receiver = self.pop_stack().null_check(self, Some(&multiname))?;
-
-        let value = receiver.call_property(&multiname, args, self)?;
+        let value = if multiname.has_lazy_component() {
+            let multiname = multiname.fill_with_runtime_params(self)?;
+            let receiver = self.pop_stack().null_check(self, Some(&multiname))?;
+            receiver.call_property(&multiname, args, self)?
+        } else {
+            let receiver = self.pop_stack();
+            self.call_property_cached(receiver, multiname, args)?
+        };
 
         self.push_stack(value);
 
@@ -1129,9 +1194,14 @@ impl<'a, 'gc> Activation<'a, 'gc> {
         arg_count: u32,
     ) -> Result<(), Error<'gc>> {
         let args = self.get_args(arg_count);
-        let multiname = multiname.fill_with_runtime_params(self)?;
-        let receiver = self.pop_stack().null_check(self, Some(&multiname))?;
-        let function = receiver.get_property(&multiname, self)?;
+        let function = if multiname.has_lazy_component() {
+            let multiname = multiname.fill_with_runtime_params(self)?;
+            let receiver = self.pop_stack().null_check(self, Some(&multiname))?;
+            receiver.get_property(&multiname, self)?
+        } else {
+            let receiver = self.pop_stack();
+            self.get_property_cached(receiver, multiname)?
+        };
         let value = function.call(self, Value::Null, args)?;
 
         self.push_stack(value);
@@ -1145,10 +1215,14 @@ impl<'a, 'gc> Activation<'a, 'gc> {
         arg_count: u32,
     ) -> Result<(), Error<'gc>> {
         let args = self.get_args(arg_count);
-        let multiname = multiname.fill_with_runtime_params(self)?;
-        let receiver = self.pop_stack().null_check(self, Some(&multiname))?;
-
-        receiver.call_property(&multiname, args, self)?;
+        if multiname.has_lazy_component() {
+            let multiname = multiname.fill_with_runtime_params(self)?;
+            let receiver = self.pop_stack().null_check(self, Some(&multiname))?;
+            receiver.call_property(&multiname, args, self)?;
+        } else {
+            let receiver = self.pop_stack();
+            self.call_property_cached(receiver, multiname, args)?;
+        }
 
         Ok(())
     }
@@ -1236,9 +1310,9 @@ impl<'a, 'gc> Activation<'a, 'gc> {
         multiname: Gc<'gc, Multiname<'gc>>,
     ) -> Result<(), Error<'gc>> {
         // default path for static names
-        let object = self.pop_stack().null_check(self, Some(&multiname))?;
+        let object = self.pop_stack();
 
-        let value = object.get_property(&multiname, self)?;
+        let value = self.get_property_cached(object, multiname)?;
         self.push_stack(value);
 
         Ok(())
@@ -1310,9 +1384,9 @@ impl<'a, 'gc> Activation<'a, 'gc> {
 
         let value = self.pop_stack();
 
-        let object = self.pop_stack().null_check(self, Some(&multiname))?;
+        let object = self.pop_stack();
 
-        object.set_property(&multiname, value, self)?;
+        self.set_property_cached(object, multiname, value)?;
 
         Ok(())
     }
@@ -2969,5 +3043,133 @@ impl<'a, 'gc> Activation<'a, 'gc> {
     fn op_throw(&mut self) -> Result<(), Error<'gc>> {
         let error_val = self.pop_stack();
         Err(Error::from_value(self, error_val))
+    }
+}
+
+/// Build only the values visible in the final rest/arguments array.
+fn varargs_storage<'gc>(
+    arguments: FunctionArgs<'_, 'gc>,
+    declared_count: usize,
+    rest: bool,
+    mut declared_value: impl FnMut(usize) -> Value<'gc>,
+) -> ArrayStorage<'gc> {
+    if rest {
+        ArrayStorage::from_iter((declared_count..arguments.len()).map(|i| arguments.get_at(i)))
+    } else {
+        ArrayStorage::from_iter((0..arguments.len()).map(|i| {
+            if i < declared_count {
+                declared_value(i)
+            } else {
+                arguments.get_at(i)
+            }
+        }))
+    }
+}
+
+#[cfg(test)]
+mod argument_tests {
+    use super::*;
+    use crate::player::PlayerBuilder;
+
+    #[test]
+    fn native_arguments_keep_coercion_defaults_extras_and_errors() {
+        let player = PlayerBuilder::new().build();
+        player
+            .lock()
+            .unwrap()
+            .mutate_with_update_context(|context| {
+                let method = context.avm2.class_defs().object.instance_init().unwrap();
+                let int = context.avm2.class_defs().int;
+                let boolean = context.avm2.class_defs().boolean;
+                let display_object = context.avm2.class_defs().display_object;
+                let mut activation = Activation::from_nothing(context);
+                let signature = [
+                    ResolvedParamConfig {
+                        param_type: Some(int),
+                        default_value: None,
+                    },
+                    ResolvedParamConfig {
+                        param_type: Some(boolean),
+                        default_value: Some(Value::Integer(0)),
+                    },
+                ];
+                let input = [Cell::new(Value::String(AvmString::new_utf8(
+                    activation.gc(),
+                    "12",
+                )))];
+                let resolved = activation
+                    .resolve_parameters(method, FunctionArgs::from_cell_slice(&input), &signature)
+                    .unwrap();
+                assert_eq!(resolved[0].as_i32(), 12);
+                assert!(matches!(resolved[1], Value::Bool(false)));
+                assert!(!resolved.spilled());
+                assert!(matches!(input[0].get(), Value::String(_)));
+                assert!(
+                    activation
+                        .resolve_parameters(method, FunctionArgs::empty(), &signature)
+                        .is_err()
+                );
+                let invalid_type = [ResolvedParamConfig {
+                    param_type: Some(display_object),
+                    default_value: None,
+                }];
+                assert!(
+                    activation
+                        .resolve_parameters(
+                            method,
+                            FunctionArgs::from_slice(&[Value::Integer(1)]),
+                            &invalid_type
+                        )
+                        .is_err()
+                );
+                let extra = [
+                    Cell::new(Value::Integer(2)),
+                    Cell::new(Value::Bool(true)),
+                    Cell::new(Value::Null),
+                    Cell::new(Value::Undefined),
+                    Cell::new(Value::Integer(5)),
+                ];
+                let resolved = activation
+                    .resolve_parameters(method, FunctionArgs::from_cell_slice(&extra), &signature)
+                    .unwrap();
+                assert!(resolved.spilled());
+                assert_eq!(resolved.len(), 5);
+                assert!(matches!(resolved[2], Value::Null));
+                assert!(matches!(resolved[3], Value::Undefined));
+                assert_eq!(resolved[4].as_i32(), 5);
+            });
+    }
+
+    #[test]
+    fn rest_and_arguments_preserve_declared_values_and_omit_missing_defaults() {
+        let input = [
+            Cell::new(Value::Integer(1)),
+            Cell::new(Value::Integer(2)),
+            Cell::new(Value::Integer(3)),
+        ];
+        let arguments = FunctionArgs::from_cell_slice(&input);
+        let rest = varargs_storage(arguments, 2, true, |_| {
+            panic!("rest must not read declared parameters")
+        });
+        assert_eq!(rest.length(), 1);
+        assert_eq!(rest.get(0).unwrap().as_i32(), 3);
+        let args = varargs_storage(arguments, 2, false, |i| Value::Integer(10 + i as i32));
+        assert_eq!(args.length(), 3);
+        assert_eq!(args.get(0).unwrap().as_i32(), 10);
+        assert_eq!(args.get(1).unwrap().as_i32(), 11);
+        assert_eq!(args.get(2).unwrap().as_i32(), 3);
+        let short = FunctionArgs::from_slice(&[Value::Integer(1)]);
+        let args = varargs_storage(short, 2, false, |i| {
+            assert_eq!(i, 0, "missing default must not be exposed in arguments");
+            Value::Integer(9)
+        });
+        assert_eq!(args.length(), 1);
+        assert_eq!(args.get(0).unwrap().as_i32(), 9);
+        let rest = varargs_storage(short, 2, true, |_| panic!("no declared parameters"));
+        assert_eq!(rest.length(), 0);
+        assert_eq!(
+            varargs_storage(FunctionArgs::empty(), 0, false, |_| panic!()).length(),
+            0
+        );
     }
 }

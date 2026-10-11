@@ -2566,7 +2566,8 @@ impl<'gc> TDisplayObject<'gc> for EditText<'gc> {
 
     /// Construct objects placed on this frame.
     fn construct_frame(self, context: &mut UpdateContext<'gc>) {
-        if self.movie().is_action_script_3() && self.object2().is_none() {
+        // Most visits are to objects that were already constructed.
+        if self.object2().is_none() && self.movie().is_action_script_3() {
             self.construct_as_avm2_object(context, self.into());
             self.on_construction_complete(context);
         }

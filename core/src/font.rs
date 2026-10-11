@@ -636,7 +636,10 @@ impl<'gc> Font<'gc> {
             .glyphs
             .into_iter()
             .enumerate()
-            .map(|(index, swf_glyph)| {
+            .map(|(index, mut swf_glyph)| {
+                // Embedded glyphs can remain unrendered for the movie's lifetime.
+                // Keep their records without the parser's unused growth capacity.
+                swf_glyph.shape_records.shrink_to_fit();
                 let code = swf_glyph.code;
                 // TODO: Flash doesn't care whether it's a surrogate code point or not.
                 //   We should probably rethink using Rust's char for Flash characters.

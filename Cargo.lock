@@ -3806,6 +3806,7 @@ dependencies = [
  "clap",
  "env_logger",
  "glow 0.14.2",
+ "libc",
  "libloading",
  "log",
  "raw-window-handle",
@@ -3818,6 +3819,8 @@ dependencies = [
  "sdl2",
  "thiserror 1.0.69",
  "tokio",
+ "tracing",
+ "tracing-subscriber",
  "ttf-parser",
  "url",
 ]

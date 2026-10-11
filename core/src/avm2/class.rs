@@ -859,6 +859,7 @@ impl<'gc> Class<'gc> {
             None,
             None,
             self.0.super_class.map(|c| c.vtable()),
+            None,
             context,
         )?);
 

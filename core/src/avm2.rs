@@ -65,9 +65,15 @@ mod method;
 mod multiname;
 mod namespace;
 pub mod object;
+mod object_census;
+mod slot_storage;
 mod op;
 mod optimizer;
 mod parameters;
+mod profile;
+mod property_cache;
+#[cfg(test)]
+pub(crate) mod test_utils;
 pub mod property;
 mod property_map;
 mod qname;
@@ -115,6 +121,14 @@ const BROADCAST_WHITELIST: [&[u8]; 4] =
 #[derive(Collect)]
 #[collect(no_drop)]
 pub struct Avm2<'gc> {
+    #[collect(require_static)]
+    pub(super) profiler: Option<std::rc::Rc<std::cell::RefCell<profile::Profiler>>>,
+    /// Bounded, weakly keyed resolution cache for remaining static-name ops.
+    property_cache: property_cache::PropertyCache<'gc>,
+    pub(crate) object_census: Option<Box<object_census::ObjectCensus<'gc>>>,
+    #[collect(require_static)]
+    slot_layout_cache: Option<Box<slot_storage::LayoutCache>>,
+    pub(crate) timeline_script_cache_enabled: bool,
     /// The Flash Player version we're emulating.
     player_version: u8,
 
@@ -195,7 +209,37 @@ pub struct Avm2<'gc> {
     pub optimizer_enabled: bool,
 }
 
+/// Components of the nested AVM2 timeline lifecycle, for optional profiling.
+pub(crate) enum TimelineProfilePhase {
+    Construct,
+    Scripts,
+    Broadcast,
+    Cleanup,
+}
+
 impl<'gc> Avm2<'gc> {
+    pub(crate) fn profile_timeline(&self, phase: TimelineProfilePhase) -> Option<profile::Span> {
+        let kind = match phase {
+            TimelineProfilePhase::Construct => profile::Kind::TimelineConstruct,
+            TimelineProfilePhase::Scripts => profile::Kind::TimelineScripts,
+            TimelineProfilePhase::Broadcast => profile::Kind::TimelineBroadcast,
+            TimelineProfilePhase::Cleanup => profile::Kind::TimelineCleanup,
+        };
+        profile::Profiler::phase(&self.profiler, kind)
+    }
+
+    pub(crate) fn profile_object(&mut self, object: Object<'gc>) {
+        if let Some(census) = &mut self.object_census { census.register(object); }
+    }
+
+    pub(crate) fn report_profile(&mut self, mc: &Mutation<'gc>) {
+        if let Some(profile) = &self.profiler {
+            if profile.borrow_mut().report() {
+                if let Some(census) = &mut self.object_census { census.report(mc); }
+                if let Some(cache) = &self.slot_layout_cache { cache.report(); }
+            }
+        }
+    }
     /// Construct a new AVM interpreter.
     pub fn new(
         context: &mut StringContext<'gc>,
@@ -210,6 +254,12 @@ impl<'gc> Avm2<'gc> {
         let namespaces = CommonNamespaces::new(context);
 
         Self {
+            profiler: profile::Profiler::from_env(),
+            property_cache: property_cache::PropertyCache::from_env(),
+            timeline_script_cache_enabled: std::env::var_os("TRIMUI_DISABLE_SCRIPT_TREE_CACHE")
+                .is_none(),
+            object_census: object_census::ObjectCensus::from_env(),
+            slot_layout_cache: None,
             player_version,
             player_runtime,
             stack: Stack::new(mc),

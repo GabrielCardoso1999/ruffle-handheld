@@ -367,6 +367,9 @@ pub struct Player {
     /// is raised. This defaults to 15 seconds but can be changed.
     max_execution_duration: Duration,
 
+    /// An explicit host setting takes priority over the root SWF's ScriptLimits.
+    execution_duration_override: Option<Duration>,
+
     /// Self-reference to ourselves.
     ///
     /// This is a weak reference that is upgraded and handed out in various
@@ -2285,6 +2288,42 @@ impl Player {
         }
     }
 
+    /// Log a bounded display-tree snapshot for frontend rendering diagnostics.
+    pub fn log_scene_profile(&mut self) {
+        self.mutate_with_update_context(|context| {
+            let mut pending = std::collections::VecDeque::new();
+            pending.push_back((DisplayObject::from(context.stage), 0, None::<usize>));
+            let mut visited = 0;
+            // Walk by depth so large menu subtrees do not hide scene siblings.
+            while let Some((node, depth, parent)) = pending.pop_front() {
+                let index = visited;
+                visited += 1;
+                let frame = node.as_movie_clip().map(|clip| clip.current_frame());
+                tracing::warn!(
+                    "SCENENODE index={} parent={:?} depth={} id={} name={:?} visible={} alpha={:.3} frame={:?}",
+                    index,
+                    parent,
+                    depth,
+                    node.id(),
+                    node.name().map(|name| name.to_utf8_lossy().into_owned()),
+                    node.visible(),
+                    node.alpha(),
+                    frame,
+                );
+                if depth < 6 && node.visible() && node.alpha() > 0.0 {
+                    if let Some(container) = node.as_container() {
+                        for child in container.iter_render_list() {
+                            if visited + pending.len() >= 512 {
+                                break;
+                            }
+                            pending.push_back((child, depth + 1, Some(index)));
+                        }
+                    }
+                }
+            }
+        });
+    }
+
     /// Runs the closure `f` with an `UpdateContext`.
     /// This takes cares of populating the `UpdateContext` struct, avoiding borrow issues.
     pub fn mutate_with_update_context<F, R>(&mut self, f: F) -> R
@@ -2356,7 +2395,8 @@ impl Player {
                 external_interface,
                 start_time: this.start_time,
                 update_start: Instant::now(),
-                max_execution_duration: this.max_execution_duration,
+                max_execution_duration: &mut this.max_execution_duration,
+                execution_duration_override: this.execution_duration_override,
                 focus_tracker: stage.focus_tracker(),
                 times_get_time_called: 0,
                 time_offset: &mut this.time_offset,
@@ -2427,22 +2467,42 @@ impl Player {
     where
         F: for<'a, 'gc> FnOnce(&mut UpdateContext<'gc>) -> R,
     {
+        static PROFILE_UPDATE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let started = (*PROFILE_UPDATE.get_or_init(|| {
+            std::env::var_os("TRIMUI_PROFILE_UPDATE").is_some()
+        })).then(Instant::now);
         let rval = self.mutate_with_update_context(|context| {
+            context.avm2.report_profile(context.gc_context);
             let rval = func(context);
 
             Self::run_actions(context);
 
             rval
         });
+        let actions_finished = started.map(|_| Instant::now());
 
         // Update mouse state (check for new hovered button, etc.)
         self.mutate_with_update_context(|context| {
             Self::update_drag(context);
         });
         self.update_mouse_state(EnumSet::empty(), false, &mut false);
+        let mouse_finished = started.map(|_| Instant::now());
 
         // GC
         self.gc_arena.borrow_mut().collect_debt();
+        if let (Some(started), Some(actions_finished), Some(mouse_finished)) =
+            (started, actions_finished, mouse_finished)
+        {
+            let finished = Instant::now();
+            if finished.duration_since(started).as_secs_f64() >= 0.050 {
+                eprintln!(
+                    "UPDATEPROFILE actions_ms={:.3} mouse_ms={:.3} gc_ms={:.3}",
+                    actions_finished.duration_since(started).as_secs_f64() * 1000.0,
+                    mouse_finished.duration_since(actions_finished).as_secs_f64() * 1000.0,
+                    finished.duration_since(mouse_finished).as_secs_f64() * 1000.0,
+                );
+            }
+        }
 
         rval
     }
@@ -2543,7 +2603,8 @@ impl Player {
     }
 
     pub fn set_max_execution_duration(&mut self, max_execution_duration: Duration) {
-        self.max_execution_duration = max_execution_duration
+        self.max_execution_duration = max_execution_duration;
+        self.execution_duration_override = Some(max_execution_duration);
     }
 
     pub fn callstack(&self) -> StaticCallstack {
@@ -2646,7 +2707,7 @@ pub struct PlayerBuilder {
     allow_fullscreen: bool,
     fullscreen: bool,
     letterbox: Letterbox,
-    max_execution_duration: Duration,
+    max_execution_duration: Option<Duration>,
     viewport_width: u32,
     viewport_height: u32,
     viewport_scale_factor: f64,
@@ -2696,13 +2757,8 @@ impl PlayerBuilder {
             forced_scale_mode: false,
             allow_fullscreen: true,
             fullscreen: false,
-            // Disable script timeout in debug builds by default.
             letterbox: Letterbox::Fullscreen,
-            max_execution_duration: Duration::from_secs(if cfg!(debug_assertions) {
-                u64::MAX
-            } else {
-                15
-            }),
+            max_execution_duration: None,
             viewport_width: 550,
             viewport_height: 400,
             viewport_scale_factor: 1.0,
@@ -2825,10 +2881,11 @@ impl PlayerBuilder {
         self
     }
 
-    /// Sets the maximum execution time of ActionScript code.
+    /// Explicitly sets the maximum execution time of ActionScript code,
+    /// overriding the root SWF's ScriptLimits declaration.
     #[inline]
     pub fn with_max_execution_duration(mut self, duration: Duration) -> Self {
-        self.max_execution_duration = duration;
+        self.max_execution_duration = Some(duration);
         self
     }
 
@@ -3072,7 +3129,9 @@ impl PlayerBuilder {
                 start_time: Instant::now(),
                 time_offset: 0,
                 time_til_next_timer: None,
-                max_execution_duration: self.max_execution_duration,
+                max_execution_duration: self.max_execution_duration
+                    .unwrap_or(Duration::from_secs(15)),
+                execution_duration_override: self.max_execution_duration,
                 actions_since_timeout_check: 0,
 
                 // Input
@@ -3303,3 +3362,242 @@ pub enum PlayerMode {
     /// Represents the debug version of Flash Player, i.e. flashplayerdebugger.
     Debug,
 }
+
+#[cfg(test)]
+mod bound_method_gc_tests {
+    use super::*;
+    use crate::avm2::object::{ScriptObject, ScriptObjectHandle, TObject};
+    use crate::avm2::{Activation, FunctionArgs, Value};
+    use crate::string::AvmString;
+
+    #[test]
+    fn object_census_deduplicates_receivers_and_does_not_keep_them_alive() {
+        let player = PlayerBuilder::new().build();
+        let mut player = player.lock().unwrap();
+        let holder = player.mutate_with_update_context(|context| {
+            context.avm2.object_census = Some(Default::default());
+            let mut activation = Activation::from_nothing(context);
+            let point = activation.context.avm2.classes().point;
+            let receiver = point.construct(&mut activation, &[]).unwrap().as_object().unwrap();
+            activation.context.avm2.profile_object(receiver);
+            let ephemeral = crate::avm2::object::ScriptObject::new_object(activation.context);
+            activation.context.avm2.profile_object(ephemeral);
+            let mc = activation.gc();
+            let stats = activation.context.avm2.object_census.as_mut().unwrap().snapshot(mc);
+            assert_eq!(stats.objects, 2);
+            assert!(stats.slots >= 2);
+            assert_eq!(stats.slot_types.iter().sum::<usize>(), stats.slots);
+            assert!(stats.slot_bytes <= stats.slots * std::mem::size_of::<Value<'_>>());
+            assert_eq!(stats.slot_baseline_bytes, stats.slots * std::mem::size_of::<Value<'_>>());
+            ScriptObjectHandle::stash(activation.context, ScriptObject(receiver.gc_base()))
+        });
+        player.gc_arena.borrow_mut().finish_cycle();
+        player.mutate_with_update_context(|context| {
+            let mc = context.gc();
+            let stats = context.avm2.object_census.as_mut().unwrap().snapshot(mc);
+            assert_eq!(stats.objects, 1);
+        });
+        drop(holder);
+        player.gc_arena.borrow_mut().finish_cycle();
+        player.mutate_with_update_context(|context| {
+            let mc = context.gc();
+            assert_eq!(context.avm2.object_census.as_mut().unwrap().snapshot(mc).objects, 0);
+        });
+    }
+
+    #[test]
+    fn sparse_and_dense_caches_keep_closures_and_bound_receivers_alive() {
+        let player = PlayerBuilder::new().build();
+        let mut player = player.lock().unwrap();
+        let holders = player.mutate_with_update_context(|context| {
+            let dispatcher = context.avm2.classes().eventdispatcher;
+            let mut activation = Activation::from_nothing(context);
+            let name = AvmString::new_ascii_static(activation.gc(), b"hasEventListener");
+            [0, 10_000].map(|id| {
+                // EventDispatcher receivers have no display-tree or orphan roots that
+                // could independently keep the receiver's own cache alive.
+                let receiver = dispatcher.construct(&mut activation, &[]).unwrap();
+                let callback = receiver
+                    .get_public_property(name, &mut activation)
+                    .unwrap()
+                    .as_object()
+                    .unwrap()
+                    .as_function_object()
+                    .unwrap();
+                let holder = ScriptObject::new_object(activation.context)
+                    .as_script_object()
+                    .unwrap();
+                holder
+                    .base()
+                    .install_bound_method(activation.gc(), id, callback);
+                (id, ScriptObjectHandle::stash(activation.context, holder))
+            })
+        });
+        // Only the holders are rooted; closures and receivers must be traced
+        // through both cache representations, including the lazily created Box.
+        player.gc_arena.borrow_mut().finish_cycle();
+        player.mutate_with_update_context(|context| {
+            for (id, handle) in &holders {
+                let holder = handle.fetch(context);
+                let callback = holder.base().get_bound_method(*id).unwrap();
+                let mut activation = Activation::from_nothing(context);
+                let event = Value::from(AvmString::new_ascii_static(activation.gc(), b"cacheTest"));
+                let result = Value::from(callback)
+                    .call(
+                        &mut activation,
+                        Value::Null,
+                        FunctionArgs::from_slice(&[event]),
+                    )
+                    .unwrap();
+                assert!(matches!(result, Value::Bool(false)));
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod script_timeout_tests {
+    use super::*;
+    use swf::{Compression, FileAttributes, Fixed8, Header, Rectangle, Tag};
+
+    fn header() -> Header {
+        Header {
+            compression: Compression::None,
+            version: 10,
+            stage_size: Rectangle::default(),
+            frame_rate: Fixed8::from_f32(30.0),
+            num_frames: 1,
+        }
+    }
+
+    fn movie_with_tags(tags: &[Tag<'_>]) -> SwfMovie {
+        let mut data = Vec::new();
+        swf::write_swf(&header(), tags, &mut data).unwrap();
+        SwfMovie::from_data(&data, "file:///timeout-test.swf".into(), None).unwrap()
+    }
+
+    fn movie(timeout: Option<u16>, avm2: bool) -> SwfMovie {
+        let mut tags = Vec::new();
+        if avm2 {
+            tags.push(Tag::FileAttributes(FileAttributes::IS_ACTION_SCRIPT_3));
+        }
+        if let Some(seconds) = timeout {
+            tags.push(Tag::ScriptLimits {
+                max_recursion_depth: 1000,
+                timeout_in_seconds: seconds,
+            });
+        }
+        tags.push(Tag::ShowFrame);
+        movie_with_tags(&tags)
+    }
+
+    #[test]
+    fn default_and_declared_timeout_for_both_vms() {
+        for avm2 in [false, true] {
+            for (declared, expected) in [(None, 15), (Some(60), 60), (Some(0), 15)] {
+                let player = PlayerBuilder::new()
+                    .with_movie(movie(declared, avm2))
+                    .build();
+                let mut player = player.lock().unwrap();
+                assert_eq!(
+                    player.max_execution_duration(),
+                    Duration::from_secs(expected)
+                );
+                player.mutate_with_update_context(|context| {
+                    assert_eq!(
+                        *context.max_execution_duration,
+                        Duration::from_secs(expected)
+                    );
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_timeout_overrides_declaration_even_when_equal_to_default() {
+        for seconds in [15, 120] {
+            let player = PlayerBuilder::new()
+                .with_max_execution_duration(Duration::from_secs(seconds))
+                .with_movie(movie(Some(60), true))
+                .build();
+            assert_eq!(
+                player.lock().unwrap().max_execution_duration(),
+                Duration::from_secs(seconds)
+            );
+        }
+    }
+
+    #[test]
+    fn deferred_root_loading_and_replacement_resolve_again() {
+        let player = PlayerBuilder::new().build();
+        let mut player = player.lock().unwrap();
+        for (declared, expected) in [(Some(60), 60), (Some(30), 30), (None, 15)] {
+            player.mutate_with_update_context(|context| {
+                context.replace_root_movie(movie(declared, true));
+                // The current update must see it, as well as subsequent updates.
+                assert_eq!(
+                    *context.max_execution_duration,
+                    Duration::from_secs(expected)
+                );
+            });
+            assert_eq!(
+                player.max_execution_duration(),
+                Duration::from_secs(expected)
+            );
+        }
+        player.set_max_execution_duration(Duration::from_secs(90));
+        player.mutate_with_update_context(|context| {
+            context.replace_root_movie(movie(Some(60), true));
+        });
+        assert_eq!(player.max_execution_duration(), Duration::from_secs(90));
+    }
+
+    #[test]
+    fn nested_sprite_limits_do_not_override_root() {
+        let movie = movie_with_tags(&[
+            Tag::DefineSprite(swf::Sprite {
+                id: 1,
+                num_frames: 1,
+                tags: vec![
+                    Tag::ScriptLimits {
+                        max_recursion_depth: 1000,
+                        timeout_in_seconds: 120,
+                    },
+                    Tag::ShowFrame,
+                ],
+            }),
+            Tag::ScriptLimits {
+                max_recursion_depth: 1000,
+                timeout_in_seconds: 60,
+            },
+            Tag::ShowFrame,
+        ]);
+        assert_eq!(movie.script_timeout_seconds(), Some(60));
+        let player = PlayerBuilder::new().with_movie(movie).build();
+        assert_eq!(
+            player.lock().unwrap().max_execution_duration(),
+            Duration::from_secs(60)
+        );
+    }
+
+    #[test]
+    fn truncated_limits_fall_back_to_default() {
+        let mut data = Vec::new();
+        let tag_header = ((swf::TagCode::ScriptLimits as u16) << 6) | 2;
+        let mut tags = tag_header.to_le_bytes().to_vec();
+        tags.extend_from_slice(&1000u16.to_le_bytes());
+        tags.extend_from_slice(&0u16.to_le_bytes()); // End
+        swf::write::write_swf_raw_tags(&header(), &tags, &mut data).unwrap();
+        let movie = SwfMovie::from_data(&data, "file:///invalid-limits.swf".into(), None).unwrap();
+        assert_eq!(movie.script_timeout_seconds(), None);
+        let player = PlayerBuilder::new().with_movie(movie).build();
+        assert_eq!(
+            player.lock().unwrap().max_execution_duration(),
+            Duration::from_secs(15)
+        );
+    }
+}
+
+#[cfg(all(test, target_pointer_width = "64"))]
+#[path = "avm2/slot_storage_gc_tests.rs"]
+mod typed_slot_gc_tests;

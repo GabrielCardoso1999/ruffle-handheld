@@ -49,18 +49,16 @@ impl<'gc> Graphic<'gc> {
     /// Construct a `Graphic` from it's associated `Shape` tag.
     pub fn from_swf_tag(
         context: &mut UpdateContext<'gc>,
-        swf_shape: swf::Shape,
+        mut swf_shape: swf::Shape,
         movie: Arc<SwfMovie>,
     ) -> Self {
-        let library = context.library.library_for_movie(movie.clone()).unwrap();
+        // Parsed records remain in the library for hit testing and lazy rendering.
+        // They will not grow again, so release the parser's spare capacity.
+        swf_shape.shape.shrink_to_fit();
         let shared = GraphicShared {
             id: swf_shape.id,
             bounds: swf_shape.shape_bounds,
-            render_handle: Some(
-                context
-                    .renderer
-                    .register_shape((&swf_shape).into(), &MovieLibrarySource { library }),
-            ),
+            render_handle: OnceCell::new(),
             shape: swf_shape,
             movie,
         };
@@ -82,7 +80,7 @@ impl<'gc> Graphic<'gc> {
         let shared = GraphicShared {
             id: 0,
             bounds: Default::default(),
-            render_handle: None,
+            render_handle: OnceCell::new(),
             shape: swf::Shape {
                 version: 32,
                 id: 0,
@@ -145,7 +143,8 @@ impl<'gc> TDisplayObject<'gc> for Graphic<'gc> {
     }
 
     fn construct_frame(self, context: &mut UpdateContext<'gc>) {
-        if self.movie().is_action_script_3() && self.object2().is_none() {
+        // Most visits are to objects that were already constructed.
+        if self.object2().is_none() && self.movie().is_action_script_3() {
             let class_object = self
                 .0
                 .class
@@ -201,10 +200,25 @@ impl<'gc> TDisplayObject<'gc> for Graphic<'gc> {
 
         if let Some(drawing) = self.0.drawing.get() {
             drawing.borrow().render(context);
-        } else if let Some(render_handle) = self.0.shared.get().render_handle.clone() {
+        } else {
+            let shared = self.0.shared.get();
+            // Preloading a shape must not decode and upload all of its bitmap
+            // fills. Create the renderer resources only when it is drawn.
+            let render_handle = shared
+                .render_handle
+                .get_or_init(|| {
+                    let library = context
+                        .library
+                        .library_for_movie(shared.movie.clone())
+                        .unwrap();
+                    context
+                        .renderer
+                        .register_shape((&shared.shape).into(), &MovieLibrarySource { library })
+                })
+                .clone();
             context
                 .commands
-                .render_shape(render_handle, context.transform_stack.transform())
+                .render_shape(render_handle, context.transform_stack.transform());
         }
     }
 
@@ -275,7 +289,7 @@ impl<'gc> TDisplayObject<'gc> for Graphic<'gc> {
 struct GraphicShared {
     id: CharacterId,
     shape: swf::Shape,
-    render_handle: Option<ShapeHandle>,
+    render_handle: OnceCell<ShapeHandle>,
     bounds: Rectangle<Twips>,
     movie: Arc<SwfMovie>,
 }

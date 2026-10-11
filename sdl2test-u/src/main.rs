@@ -157,6 +157,10 @@ struct Opt {
 
     #[clap(long = "no-audio", action)]
     no_audio: bool,
+
+    /// Override script timeout in seconds (otherwise use SWF ScriptLimits, then 15).
+    #[clap(long = "script-timeout", value_parser = clap::value_parser!(u64).range(1..))]
+    script_timeout: Option<u64>,
 }
 
 //const TARGET_FPS: u64 = 60; // 目标帧率
@@ -284,6 +288,9 @@ async fn main() -> Result<(), String> {
         let cjk_font_names = ui_backend.cjk_font_names();
 
         let mut builder = PlayerBuilder::new().with_ui(ui_backend);
+        if let Some(seconds) = opt.script_timeout {
+            builder = builder.with_max_execution_duration(Duration::from_secs(seconds));
+        }
 
         if opt.no_audio {
             log::warn!("Audio disabled by --no-audio; using NullAudioBackend");

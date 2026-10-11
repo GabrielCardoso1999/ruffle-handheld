@@ -1170,10 +1170,11 @@ pub struct RenderIter<'gc> {
 
 impl<'gc> RenderIter<'gc> {
     fn from_container(src: DisplayObjectContainer<'gc>) -> Self {
+        let container = src.raw_container();
         Self {
-            src: src.raw_container().render_list.clone(),
+            src: container.render_list.clone(),
             i: 0,
-            neg_i: src.num_children(),
+            neg_i: container.render_list.len(),
         }
     }
 }
