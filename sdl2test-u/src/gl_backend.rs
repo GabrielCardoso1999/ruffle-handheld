@@ -33,6 +33,7 @@ const COLOR_FRAGMENT_GLSL: &str = include_str!("../shaders/color.frag");
 const TEXTURE_VERTEX_GLSL: &str = include_str!("../shaders/texture.vert");
 const GRADIENT_FRAGMENT_GLSL: &str = include_str!("../shaders/gradient.frag");
 const BITMAP_FRAGMENT_GLSL: &str = include_str!("../shaders/bitmap.frag");
+const BLEND_FRAGMENT_GLSL: &str = include_str!("../shaders/blend.frag");
 const FILTER_COMMON_VERTEX_GLSL: &str = include_str!("../shaders/filter_common.vert");
 const FILTER_BLUR_VERTEX_GLSL: &str = include_str!("../shaders/filter_blur.vert");
 const FILTER_BLUR_FRAGMENT_GLSL: &str = include_str!("../shaders/filter_blur.frag");
@@ -177,7 +178,7 @@ pub struct GlRenderBackend {
 }
 
 // These should match the uniform names in the shaders.
-const NUM_UNIFORMS: usize = 12;
+const NUM_UNIFORMS: usize = 14;
 const UNIFORM_NAMES: [&str; NUM_UNIFORMS] = [
     "world_matrix",
     "view_matrix",
@@ -191,6 +192,8 @@ const UNIFORM_NAMES: [&str; NUM_UNIFORMS] = [
     "u_focal_point",
     "u_interpolation",
     "u_texture",
+    "u_lighten",
+    "u_destination",
 ];
 
 enum ShaderUniform {
@@ -206,6 +209,8 @@ enum ShaderUniform {
     GradientFocalPoint,
     GradientInterpolation,
     BitmapTexture,
+    Lighten,
+    DestinationTexture,
 }
 
 struct ShaderProgram {
@@ -214,6 +219,7 @@ struct ShaderProgram {
     vertex_position_location: u32,
     vertex_color_location: u32,
     num_vertex_attributes: u32,
+    lighten: Cell<bool>,
 }
 
 impl ShaderProgram {
@@ -266,7 +272,14 @@ impl ShaderProgram {
                 vertex_position_location,
                 vertex_color_location,
                 num_vertex_attributes,
+                lighten: Cell::new(false),
             })
+        }
+    }
+
+    fn set_lighten(&self, gl: &glow::Context, enabled: bool) {
+        if self.lighten.replace(enabled) != enabled {
+            self.uniform1i(gl, ShaderUniform::Lighten, enabled as i32);
         }
     }
 
@@ -594,6 +607,7 @@ fn as_mesh(handle: &ShapeHandle) -> &Mesh {
 
 #[derive(Debug)]
 struct Draw {
+    bounds: [f32; 4],
     draw_type: DrawType,
     vao: glow::VertexArray,
     vertex_buffer: Option<glow::Buffer>,
@@ -711,11 +725,11 @@ impl GlRenderBackend {
 
         let color_vertex = Self::compile_shader(&gl, glow::VERTEX_SHADER, COLOR_VERTEX_GLSL)?;
         let texture_vertex = Self::compile_shader(&gl, glow::VERTEX_SHADER, TEXTURE_VERTEX_GLSL)?;
-        let color_fragment = Self::compile_shader(&gl, glow::FRAGMENT_SHADER, COLOR_FRAGMENT_GLSL)?;
+        let color_fragment = Self::compile_draw_fragment(&gl, COLOR_FRAGMENT_GLSL)?;
         let bitmap_fragment =
-            Self::compile_shader(&gl, glow::FRAGMENT_SHADER, BITMAP_FRAGMENT_GLSL)?;
+            Self::compile_draw_fragment(&gl, BITMAP_FRAGMENT_GLSL)?;
         let gradient_fragment =
-            Self::compile_shader(&gl, glow::FRAGMENT_SHADER, GRADIENT_FRAGMENT_GLSL)?;
+            Self::compile_draw_fragment(&gl, GRADIENT_FRAGMENT_GLSL)?;
         let filter_common_vertex =
             Self::compile_shader(&gl, glow::VERTEX_SHADER, FILTER_COMMON_VERTEX_GLSL)?;
         let filter_blur_vertex =
@@ -959,6 +973,10 @@ impl GlRenderBackend {
             renderer.gl.use_program(Some(renderer.bitmap_program.program));
         }
         renderer.bitmap_program.uniform1i(&renderer.gl, ShaderUniform::BitmapTexture, 0);
+        for program in [&renderer.color_program, &renderer.bitmap_program, &renderer.gradient_program] {
+            unsafe { renderer.gl.use_program(Some(program.program)); }
+            program.uniform1i(&renderer.gl, ShaderUniform::DestinationTexture, 1);
+        }
         unsafe {
             renderer.gl.use_program(None);
         }
@@ -1094,6 +1112,7 @@ impl GlRenderBackend {
         }
 
         let draws = vec![Draw {
+            bounds: [0.0, 0.0, 1.0, 1.0],
             draw_type: DrawType::Bitmap(BitmapDraw {
                 matrix: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
                 handle: None,
@@ -1108,6 +1127,12 @@ impl GlRenderBackend {
         }];
 
         Ok(draws)
+    }
+
+    fn compile_draw_fragment(gl: &glow::Context, source: &str) -> Result<glow::Shader, GlError> {
+        let (declarations, main) = source.split_once("void main()").expect("draw shader main");
+        Self::compile_shader(gl, glow::FRAGMENT_SHADER,
+            &format!("{declarations}\n{BLEND_FRAGMENT_GLSL}\nvoid main(){main}"))
     }
 
     fn compile_shader(
@@ -2793,6 +2818,13 @@ impl GlRenderBackend {
             }
 
             let vertices: Vec<_> = draw.vertices.into_iter().map(Vertex::from).collect();
+            let mut bounds = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
+            for vertex in &vertices {
+                bounds[0] = bounds[0].min(vertex.position[0]);
+                bounds[1] = bounds[1].min(vertex.position[1]);
+                bounds[2] = bounds[2].max(vertex.position[0]);
+                bounds[3] = bounds[3].max(vertex.position[1]);
+            }
             storage_bytes += vertices.len() * std::mem::size_of::<Vertex>()
                 + draw.indices.len() * std::mem::size_of::<u32>();
             unsafe {
@@ -2858,6 +2890,7 @@ impl GlRenderBackend {
 
             draws.push(match draw.draw_type {
                 TessDrawType::Color => Draw {
+                    bounds,
                     draw_type: DrawType::Color,
                     vao,
                     vertex_buffer: Some(vertex_buffer),
@@ -2866,6 +2899,7 @@ impl GlRenderBackend {
                     num_mask_indices,
                 },
                 TessDrawType::Gradient { matrix, gradient } => Draw {
+                    bounds,
                     draw_type: DrawType::Gradient(Box::new(Gradient::new(
                         lyon_mesh.gradients[gradient].clone(),
                         matrix,
@@ -2877,6 +2911,7 @@ impl GlRenderBackend {
                     num_mask_indices,
                 },
                 TessDrawType::Bitmap(bitmap) => Draw {
+                    bounds,
                     draw_type: DrawType::Bitmap(BitmapDraw {
                         matrix: bitmap.matrix,
                         handle: bitmap_source.bitmap_handle(bitmap.bitmap_id, self),
@@ -3003,6 +3038,11 @@ impl GlRenderBackend {
                 (glow::FUNC_ADD, glow::ONE, glow::ONE_MINUS_SRC_ALPHA)
             }
             RenderBlendMode::Builtin(BlendMode::Add) => (glow::FUNC_ADD, glow::ONE, glow::ONE),
+            // For premultiplied colors, Screen is S + D - S * D.
+            // Black effect backgrounds contribute zero instead of hiding the scene.
+            RenderBlendMode::Builtin(BlendMode::Screen) => {
+                (glow::FUNC_ADD, glow::ONE, glow::ONE_MINUS_SRC_COLOR)
+            }
             RenderBlendMode::Builtin(BlendMode::Subtract) => {
                 (glow::FUNC_REVERSE_SUBTRACT, glow::ONE, glow::ONE)
             }
@@ -3013,6 +3053,58 @@ impl GlRenderBackend {
             self.gl
                 .blend_func_separate(src_rgb, dst_rgb, glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
         }
+    }
+
+    fn prepare_lighten_blend(
+        &mut self,
+        world: &[[f32; 4]; 4],
+        bounds: [f32; 4],
+    ) -> Option<ScratchTexture> {
+        if !matches!(self.blend_modes.last(), Some(RenderBlendMode::Builtin(BlendMode::Lighten)))
+            || matches!(self.mask_state, MaskState::DrawMaskStencil | MaskState::ClearMaskStencil)
+        {
+            return None;
+        }
+
+        let mut min = [f32::INFINITY; 2];
+        let mut max = [f32::NEG_INFINITY; 2];
+        for x in [bounds[0], bounds[2]] {
+            for y in [bounds[1], bounds[3]] {
+                let wx = world[0][0] * x + world[1][0] * y + world[3][0];
+                let wy = world[0][1] * x + world[1][1] * y + world[3][1];
+                for axis in 0..2 {
+                    let clip = self.view_matrix[0][axis] * wx
+                        + self.view_matrix[1][axis] * wy + self.view_matrix[3][axis];
+                    let size = if axis == 0 { self.renderbuffer_width } else { self.renderbuffer_height };
+                    let pixel = (clip + 1.0) * 0.5 * size as f32;
+                    min[axis] = min[axis].min(pixel);
+                    max[axis] = max[axis].max(pixel);
+                }
+            }
+        }
+        if !min.into_iter().chain(max).all(f32::is_finite) {
+            return None;
+        }
+        // Include rasterization edges, and copy only the geometry's screen bounds.
+        let x = (min[0].floor() as i32).saturating_sub(1).clamp(0, self.renderbuffer_width);
+        let y = (min[1].floor() as i32).saturating_sub(1).clamp(0, self.renderbuffer_height);
+        let right = (max[0].ceil() as i32).saturating_add(1).clamp(0, self.renderbuffer_width);
+        let top = (max[1].ceil() as i32).saturating_add(1).clamp(0, self.renderbuffer_height);
+        if right <= x || top <= y { return None; }
+        // Full surface storage makes the snapshot reusable across moving sprites;
+        // only the affected rectangle is transferred, entirely within the GPU.
+        let snapshot = match self.acquire_scratch_texture(
+            self.renderbuffer_width as u32, self.renderbuffer_height as u32,
+        ) {
+            Ok(snapshot) => snapshot,
+            Err(error) => { log::error!("Unable to snapshot Lighten backdrop: {error}"); return None; }
+        };
+        self.bind_texture_unit(1, snapshot.texture);
+        unsafe {
+            self.gl.copy_tex_sub_image_2d(glow::TEXTURE_2D, 0, x, y, x, y, right - x, top - y);
+            self.gl.active_texture(glow::TEXTURE0);
+        }
+        Some(snapshot)
     }
 
     fn commands_use_stencil(commands: &CommandList) -> bool {
@@ -3891,6 +3983,7 @@ impl GlRenderBackend {
         let add_color = [0.0; 4];
 
         self.set_stencil_state();
+        let backdrop = self.prepare_lighten_blend(&world_matrix, [0.0, 0.0, 1.0, 1.0]);
 
         let program = &self.color_program;
 
@@ -3906,6 +3999,7 @@ impl GlRenderBackend {
 
         self.color_program
             .uniform_matrix4fv(&self.gl, ShaderUniform::WorldMatrix, &world_matrix);
+        program.set_lighten(&self.gl, backdrop.is_some());
         if Some(mult_color) != self.mult_color {
             self.color_program
                 .uniform4fv(&self.gl, ShaderUniform::MultColor, &mult_color);
@@ -3928,6 +4022,7 @@ impl GlRenderBackend {
         unsafe {
             self.gl.draw_elements(MODE, count, glow::UNSIGNED_INT, 0);
         }
+        if let Some(backdrop) = backdrop { self.release_scratch_texture(backdrop); }
     }
 }
 
@@ -4791,13 +4886,6 @@ impl CommandHandler for GlRenderBackend {
     ) {
         self.set_stencil_state();
         let entry = as_registry_data(&bitmap);
-        let quad = &self.bitmap_quad_draws;
-        let draw = &quad[0];
-        let bitmap_matrix = if let DrawType::Bitmap(BitmapDraw { matrix, .. }) = &draw.draw_type {
-            matrix
-        } else {
-            unreachable!()
-        };
 
         let mut matrix = transform.matrix;
         pixel_snapping.apply(&mut matrix);
@@ -4821,6 +4909,13 @@ impl CommandHandler for GlRenderBackend {
         let mult_color = transform.color_transform.mult_rgba_normalized();
         let add_color = transform.color_transform.add_rgba_normalized();
 
+        let backdrop = self.prepare_lighten_blend(&world_matrix, [0.0, 0.0, 1.0, 1.0]);
+        let draw = &self.bitmap_quad_draws[0];
+        let bitmap_matrix = if let DrawType::Bitmap(BitmapDraw { matrix, .. }) = &draw.draw_type {
+            matrix
+        } else {
+            unreachable!()
+        };
         self.bind_vertex_array(Some(draw.vao));
 
         let program = &self.bitmap_program;
@@ -4836,6 +4931,7 @@ impl CommandHandler for GlRenderBackend {
         }
 
         program.uniform_matrix4fv(&self.gl, ShaderUniform::WorldMatrix, &world_matrix);
+        program.set_lighten(&self.gl, backdrop.is_some());
         if Some(mult_color) != self.mult_color {
             program.uniform4fv(&self.gl, ShaderUniform::MultColor, &mult_color);
             self.mult_color = Some(mult_color);
@@ -4860,6 +4956,7 @@ impl CommandHandler for GlRenderBackend {
             self.gl
                 .draw_elements(glow::TRIANGLE_FAN, draw.num_indices, glow::UNSIGNED_INT, 0);
         }
+        if let Some(backdrop) = backdrop { self.release_scratch_texture(backdrop); }
     }
 
     fn render_shape(&mut self, shape: ShapeHandle, transform: Transform) {
@@ -4894,6 +4991,7 @@ impl CommandHandler for GlRenderBackend {
                 continue;
             }
 
+            let backdrop = self.prepare_lighten_blend(&world_matrix, draw.bounds);
             self.bind_vertex_array(Some(draw.vao));
 
             let (program, program_index) = match &draw.draw_type {
@@ -4916,6 +5014,7 @@ impl CommandHandler for GlRenderBackend {
                 program.uniform4fv(&self.gl, ShaderUniform::AddColor, &add_color);
                 initialized_programs[program_index] = true;
             }
+            program.set_lighten(&self.gl, backdrop.is_some());
 
             match &draw.draw_type {
                 DrawType::Color => (),
@@ -4961,6 +5060,7 @@ impl CommandHandler for GlRenderBackend {
                         Some(handle) => as_registry_data(handle),
                         None => {
                             log::warn!("Tried to render a handleless bitmap");
+                            if let Some(backdrop) = backdrop { self.release_scratch_texture(backdrop); }
                             continue;
                         }
                     };
@@ -4995,6 +5095,7 @@ impl CommandHandler for GlRenderBackend {
                 self.gl
                     .draw_elements(glow::TRIANGLES, num_indices, glow::UNSIGNED_INT, 0);
             }
+            if let Some(backdrop) = backdrop { self.release_scratch_texture(backdrop); }
         }
         self.mult_color = Some(mult_color);
         self.add_color = Some(add_color);

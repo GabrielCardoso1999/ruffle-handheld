@@ -103,5 +103,5 @@ void main() {
     }
 
     float alpha = clamp(color.a, 0.0, 1.0);
-    out_color = vec4(color.rgb * alpha, alpha);
+    out_color = apply_blend(vec4(color.rgb * alpha, alpha));
 }

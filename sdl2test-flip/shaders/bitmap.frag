@@ -23,5 +23,5 @@ void main() {
         color = vec4(color.rgb * alpha, alpha);
     }
 
-    out_color = color;
+    out_color = apply_blend(color);
 }
