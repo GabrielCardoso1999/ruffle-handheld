@@ -3003,6 +3003,11 @@ impl GlRenderBackend {
                 (glow::FUNC_ADD, glow::ONE, glow::ONE_MINUS_SRC_ALPHA)
             }
             RenderBlendMode::Builtin(BlendMode::Add) => (glow::FUNC_ADD, glow::ONE, glow::ONE),
+            // For premultiplied colors, Screen is S + D - S * D.
+            // Black effect backgrounds contribute zero instead of hiding the scene.
+            RenderBlendMode::Builtin(BlendMode::Screen) => {
+                (glow::FUNC_ADD, glow::ONE, glow::ONE_MINUS_SRC_COLOR)
+            }
             RenderBlendMode::Builtin(BlendMode::Subtract) => {
                 (glow::FUNC_REVERSE_SUBTRACT, glow::ONE, glow::ONE)
             }
@@ -5113,6 +5118,9 @@ mod tests {
         assert_eq!(actual, vec![0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255]);
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+mod blend_tests;
 
 #[cfg(all(test, target_os = "linux"))]
 #[path = "../tests/support/gl_readback.rs"]

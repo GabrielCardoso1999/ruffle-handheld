@@ -24,5 +24,4 @@ RECOVER_*.fla
 
 # Local Trimui key mappings
 /sdl2test-tb/keymap/
-/sdl2test-tb/tests
 /sdl2test-tb/render-audit.txt
