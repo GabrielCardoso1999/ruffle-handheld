@@ -22,13 +22,15 @@ struct SystemFontFace {
 pub struct SdlUiBackend {
     fallback: NullUiBackend,
     fonts: OnceCell<Vec<SystemFontFace>>,
+    empty_game_input: bool,
 }
 
 impl SdlUiBackend {
-    pub fn new() -> Self {
+    pub fn new(empty_game_input: bool) -> Self {
         Self {
             fallback: NullUiBackend::new(),
             fonts: OnceCell::new(),
+            empty_game_input,
         }
     }
 
@@ -128,6 +130,10 @@ impl SdlUiBackend {
 }
 
 impl UiBackend for SdlUiBackend {
+    fn empty_game_input_enabled(&self) -> bool {
+        self.empty_game_input
+    }
+
     fn mouse_visible(&self) -> bool {
         self.fallback.mouse_visible()
     }

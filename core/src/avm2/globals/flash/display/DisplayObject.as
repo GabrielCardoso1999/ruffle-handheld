@@ -1,8 +1,11 @@
 package flash.display {
     import __ruffle__.stub_method;
+    import __ruffle__.stub_getter;
+    import __ruffle__.stub_setter;
 
     import flash.accessibility.AccessibilityProperties;
     import flash.geom.Rectangle;
+    import flash.geom.Matrix;
     import flash.geom.Transform;
     import flash.display.DisplayObject;
     import flash.display.DisplayObjectContainer;
@@ -118,6 +121,19 @@ package flash.display {
 
         public native function get cacheAsBitmap():Boolean;
         public native function set cacheAsBitmap(value:Boolean):void;
+
+        // AIR exposes this property on desktop too, but its bitmap-cache
+        // transform is only supported on mobile. Keep normal bitmap caching.
+        [API("668")]
+        public function get cacheAsBitmapMatrix():Matrix {
+            stub_getter("flash.display.DisplayObject", "cacheAsBitmapMatrix");
+            return null;
+        }
+
+        [API("668")]
+        public function set cacheAsBitmapMatrix(value:Matrix):void {
+            stub_setter("flash.display.DisplayObject", "cacheAsBitmapMatrix");
+        }
 
         public native function hitTestPoint(x:Number, y:Number, shapeFlag:Boolean = false):Boolean;
 

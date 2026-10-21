@@ -18,6 +18,9 @@ use std::rc::Rc;
 #[collect(no_drop)]
 pub struct OrphanManager<'gc> {
     orphans: Rc<Vec<DisplayObjectWeak<'gc>>>,
+    /// Diagnostic experiment: charge incremental GC for repeated orphan scans.
+    scan_gc_debt_enabled: bool,
+    scan_gc_debt: usize,
 }
 
 impl<'gc> OrphanManager<'gc> {
@@ -52,6 +55,23 @@ impl<'gc> OrphanManager<'gc> {
         // the iteration in this method.
         let orphan_objs: Rc<_> = context.orphan_manager.orphans.clone();
 
+        if context.orphan_manager.scan_gc_debt_enabled {
+            let work = orphan_objs
+                .len()
+                .saturating_mul(std::mem::size_of::<DisplayObjectWeak<'gc>>());
+            // Bound the extra work requested at a Player::update boundary.
+            // No collection runs inside callbacks or lifecycle iteration.
+            context.orphan_manager.scan_gc_debt = context
+                .orphan_manager
+                .scan_gc_debt
+                .saturating_add(work)
+                .min(256 * 1024);
+        }
+
+        if let Some(profile) = &context.avm2.profiler {
+            profile.borrow_mut().record_orphan_scan(orphan_objs.len());
+        }
+
         for orphan in orphan_objs.iter() {
             if let Some(dobj) = valid_orphan(*orphan, context.gc()) {
                 f(dobj, context);
@@ -59,10 +79,24 @@ impl<'gc> OrphanManager<'gc> {
         }
     }
 
+    pub(crate) fn take_scan_gc_debt(&mut self) -> usize {
+        std::mem::take(&mut self.scan_gc_debt)
+    }
+
     /// Called at the end of `run_all_phases_avm2` - removes any movies
     /// that have been garbage collected, or are no longer orphans
     /// (they've since acquired a parent).
     pub fn cleanup_dead_orphans(&mut self, mc: &Mutation<'gc>) {
+        // Nested gotos may clean up while an outer lifecycle pass holds a
+        // snapshot. Avoid cloning that entire list when nothing can be removed.
+        // Upgrading weak pointers here does not run scripts or mutate the list.
+        if Rc::strong_count(&self.orphans) > 1
+            && self.orphans.iter().all(|orphan| {
+                valid_orphan(*orphan, mc).is_some_and(|dobj| dobj.placed_by_avm2_script())
+            })
+        {
+            return;
+        }
         self.orphans_mut().retain(|d| {
             if let Some(dobj) = valid_orphan(*d, mc) {
                 // All clips that become orphaned (have their parent removed, or start out with no parent)
@@ -97,6 +131,8 @@ impl<'gc> Default for OrphanManager<'gc> {
     fn default() -> Self {
         Self {
             orphans: Rc::new(Vec::new()),
+            scan_gc_debt_enabled: std::env::var_os("TRIMUI_TEST_ORPHAN_GC_DEBT").is_some(),
+            scan_gc_debt: 0,
         }
     }
 }
@@ -109,4 +145,67 @@ fn valid_orphan<'gc>(
     mc: &Mutation<'gc>,
 ) -> Option<DisplayObject<'gc>> {
     dobj.upgrade(mc).filter(|dobj| dobj.parent().is_none())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::display_object::MovieClip;
+    use crate::tag_utils::SwfMovie;
+    use std::sync::Arc;
+
+    #[test]
+    fn shared_cleanup_reuses_unchanged_list_and_preserves_removed_entry_snapshot() {
+        gc_arena::arena::rootless_mutate(|mc| {
+            let movie = Arc::new(SwfMovie::empty(10, None));
+            let kept = MovieClip::new(movie.clone(), mc);
+            kept.set_placed_by_avm2_script(true);
+            let removed = MovieClip::new(movie, mc);
+            let mut manager = OrphanManager::default();
+            manager.add_orphan_obj(kept.into());
+            let snapshot = manager.orphans.clone();
+            manager.cleanup_dead_orphans(mc);
+            assert!(Rc::ptr_eq(&snapshot, &manager.orphans));
+
+            manager.add_orphan_obj(removed.into());
+            let snapshot = manager.orphans.clone();
+            manager.cleanup_dead_orphans(mc);
+            assert!(!Rc::ptr_eq(&snapshot, &manager.orphans));
+            assert_eq!(snapshot.len(), 2);
+            assert_eq!(manager.orphans.len(), 1);
+            assert!(std::ptr::eq(manager.orphans[0].as_ptr(), kept.as_ptr()));
+
+            // The outer pass keeps its original iteration order, including the
+            // timeline-removed object, until its snapshot is released.
+            assert!(std::ptr::eq(snapshot[0].as_ptr(), kept.as_ptr()));
+            assert!(std::ptr::eq(snapshot[1].as_ptr(), removed.as_ptr()));
+        });
+    }
+
+    #[test]
+    fn collection_preserves_reachable_orphan_and_releases_weak_only_orphan() {
+        let mut arena = gc_arena::Arena::<gc_arena::Rootable![
+            (OrphanManager<'_>, MovieClip<'_>)
+        ]>::new(|mc| {
+            let movie = Arc::new(SwfMovie::empty(10, None));
+            let kept = MovieClip::new(movie.clone(), mc);
+            let garbage = MovieClip::new(movie, mc);
+            kept.set_placed_by_avm2_script(true);
+            garbage.set_placed_by_avm2_script(true);
+            let mut manager = OrphanManager::default();
+            manager.add_orphan_obj(kept.into());
+            manager.add_orphan_obj(garbage.into());
+            (manager, kept)
+        });
+        arena.finish_cycle();
+        arena.mutate_root(|mc, (manager, kept)| {
+            assert!(manager.orphans[0].upgrade(mc).is_some());
+            assert!(manager.orphans[1].upgrade(mc).is_none());
+            let snapshot = manager.orphans.clone();
+            manager.cleanup_dead_orphans(mc);
+            assert_eq!(manager.orphans.len(), 1);
+            assert_eq!(snapshot.len(), 2);
+            assert!(std::ptr::eq(manager.orphans[0].as_ptr(), kept.as_ptr()));
+        });
+    }
 }

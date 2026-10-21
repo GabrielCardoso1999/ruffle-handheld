@@ -9,6 +9,7 @@ glow = "0.14"
 thiserror = "1.0"
 raw-window-handle = "0.6"
 clap = { workspace = true }
+quick-xml = { workspace = true }
 
 ruffle_core = { path = "../core", features = [
     "audio",
@@ -29,6 +30,8 @@ ruffle_render = { path = "../render", features = ["clap"] }
 log = { workspace = true, features = ["release_max_level_error"]} 
 bytemuck = { version = "1", features = ["derive"] }
 env_logger = "0.11"
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
 
 async-task = "4.7.1"
 ttf-parser = "0.25"
@@ -42,3 +45,6 @@ tokio = { version = "1.50.0", features = ["rt-multi-thread", "macros"]}
 
 [features]
 jpegxr = ["ruffle_core/jpegxr"]
+
+[dev-dependencies]
+tempfile = { workspace = true }

@@ -204,7 +204,8 @@ fn make_lzma_reader<'a, R: Read + 'a>(
     // Bytes 0..5: LZMA properties
     // Bytes 5..13: Uncompressed length
     //
-    // To deal with the mangled header, use lzma_rs options to manually provide uncompressed length.
+    // The SWF length can be inaccurate in packed movies. Decode the LZMA
+    // payload independently of that length, as we do for Zlib SWFs.
 
     // Read compressed length (ignored)
     let _ = input.read_u32::<LittleEndian>()?;
@@ -215,12 +216,12 @@ fn make_lzma_reader<'a, R: Read + 'a>(
         &mut io::BufReader::new(input),
         &mut output,
         &Options {
-            unpacked_size: UnpackedSize::UseProvided(Some(uncompressed_length.into())),
+            unpacked_size: UnpackedSize::UseProvided(None),
             allow_incomplete: true,
             memlimit: None,
         },
     )
-    .map_err(|_| Error::invalid_data("Unable to decompress LZMA SWF."))?;
+    .map_err(|error| Error::invalid_data(format!("Unable to decompress LZMA SWF: {error}")))?;
 
     Ok(Box::new(io::Cursor::new(output)))
 }
@@ -2683,6 +2684,22 @@ pub mod tests {
         let result = decompress_swf(&junk[..]);
         // TODO: Verify correct error.
         assert!(result.is_err());
+    }
+
+    #[cfg(feature = "lzma")]
+    #[test]
+    fn read_lzma_swf_with_inaccurate_length() {
+        let original = include_bytes!("../tests/swfs/lzma.swf");
+        let expected = decompress_swf(&original[..]).unwrap();
+        let length = u32::from_le_bytes(original[4..8].try_into().unwrap());
+
+        for declared_length in [length - 8, length + 8] {
+            let mut bytes = original.to_vec();
+            bytes[4..8].copy_from_slice(&declared_length.to_le_bytes());
+            let decoded = decompress_swf(&bytes[..]).unwrap();
+            assert_eq!(decoded.data, expected.data);
+            assert_eq!(decoded.header.header, expected.header.header);
+        }
     }
 
     #[test]

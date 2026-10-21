@@ -129,6 +129,7 @@ pub struct Avm2<'gc> {
     #[collect(require_static)]
     slot_layout_cache: Option<Box<slot_storage::LayoutCache>>,
     pub(crate) timeline_script_cache_enabled: bool,
+    pub(crate) timeline_construct_cache_enabled: bool,
     /// The Flash Player version we're emulating.
     player_version: u8,
 
@@ -257,6 +258,8 @@ impl<'gc> Avm2<'gc> {
             profiler: profile::Profiler::from_env(),
             property_cache: property_cache::PropertyCache::from_env(),
             timeline_script_cache_enabled: std::env::var_os("TRIMUI_DISABLE_SCRIPT_TREE_CACHE")
+                .is_none(),
+            timeline_construct_cache_enabled: std::env::var_os("TRIMUI_DISABLE_CONSTRUCT_TREE_CACHE")
                 .is_none(),
             object_census: object_census::ObjectCensus::from_env(),
             slot_layout_cache: None,

@@ -19,10 +19,12 @@ impl CpalAudioBackend {
     pub fn new(preferred_device_name: Option<&str>) -> Result<Self, Error> {
         // Create CPAL audio device.
         let host = cpal::default_host();
-        let device = host.default_output_device().unwrap();
+        let device = host
+            .default_output_device()
+            .ok_or_else(|| Error::from(ErrorKind::DeviceNotAvailable))?;
 
         // Create audio stream for device.
-        let config = device.default_output_config().unwrap();
+        let config = device.default_output_config()?;
         let sample_format = config.sample_format();
         println!(
             "device id:{:?}, device copnfig: {:?}, sample_format:{:?}",

@@ -86,6 +86,12 @@ pub trait FileDialogResult: Any {
 pub type DialogResultFuture = OwnedFuture<Box<dyn FileDialogResult>, DialogLoaderError>;
 
 pub trait UiBackend: Any {
+    /// Opt in to an empty GameInput API for keyboard-only compatibility.
+    /// This exposes no native controllers; other backends remain unsupported.
+    fn empty_game_input_enabled(&self) -> bool {
+        false
+    }
+
     fn mouse_visible(&self) -> bool;
 
     fn set_mouse_visible(&mut self, visible: bool);

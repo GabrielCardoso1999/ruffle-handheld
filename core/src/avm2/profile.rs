@@ -79,6 +79,7 @@ pub(crate) struct Profiler {
     construct_visits: u64,
     construct_leaf_skips: u64,
     construct_unallocated: u64,
+    construct_tree_skips: u64,
     script_visits: u64,
     script_pending: u64,
     script_gotos: u64,
@@ -86,6 +87,9 @@ pub(crate) struct Profiler {
     script_tree_visits: u64,
     script_tree_skips: u64,
     stale_script_skips: u64,
+    orphan_scans: u64,
+    orphan_entries: u64,
+    orphan_peak: usize,
 }
 
 pub(crate) struct Span(Rc<RefCell<Profiler>>);
@@ -126,6 +130,7 @@ impl Profiler {
             construct_visits: 0,
             construct_leaf_skips: 0,
             construct_unallocated: 0,
+            construct_tree_skips: 0,
             script_visits: 0,
             script_pending: 0,
             script_gotos: 0,
@@ -133,6 +138,9 @@ impl Profiler {
             script_tree_visits: 0,
             script_tree_skips: 0,
             stale_script_skips: 0,
+            orphan_scans: 0,
+            orphan_entries: 0,
+            orphan_peak: 0,
         }
     }
 
@@ -294,7 +302,7 @@ impl Profiler {
             self.native_inline_calls, self.native_heap_calls,
         );
         eprintln!(
-            "AVM2TREE construct_visits={} constructed_leaf_skips={} unallocated_visits={} script_visits={} pending_script_visits={} queued_goto_visits={} scripts_executed={} script_tree_visits={} script_tree_skips={} stale_script_skips={}",
+            "AVM2TREE construct_visits={} constructed_leaf_skips={} unallocated_visits={} script_visits={} pending_script_visits={} queued_goto_visits={} scripts_executed={} script_tree_visits={} script_tree_skips={} stale_script_skips={} construct_tree_skips={}",
             self.construct_visits,
             self.construct_leaf_skips,
             self.construct_unallocated,
@@ -304,11 +312,13 @@ impl Profiler {
             self.scripts_executed,
             self.script_tree_visits,
             self.script_tree_skips,
-            self.stale_script_skips
+            self.stale_script_skips,
+            self.construct_tree_skips
         );
         self.construct_visits = 0;
         self.construct_leaf_skips = 0;
         self.construct_unallocated = 0;
+        self.construct_tree_skips = 0;
         self.script_visits = 0;
         self.script_pending = 0;
         self.script_gotos = 0;
@@ -316,6 +326,13 @@ impl Profiler {
         self.script_tree_visits = 0;
         self.script_tree_skips = 0;
         self.stale_script_skips = 0;
+        eprintln!(
+            "AVM2ORPHANS scans={} entries_visited={} peak_entries={}",
+            self.orphan_scans, self.orphan_entries, self.orphan_peak
+        );
+        self.orphan_scans = 0;
+        self.orphan_entries = 0;
+        self.orphan_peak = 0;
         eprintln!(
             "AVM2BOUND objects_total={} dense_min_slots={} entries_total={} allocated_MiB={:.3} dense_min_MiB={:.3}",
             self.bound_objects,
@@ -366,6 +383,10 @@ impl Profiler {
         self.construct_unallocated += u64::from(unallocated);
     }
 
+    pub(crate) fn record_construct_tree_skip(&mut self) {
+        self.construct_tree_skips += 1;
+    }
+
     pub(crate) fn record_script_tree_visit(&mut self, skipped: bool) {
         self.script_tree_visits += 1;
         self.script_tree_skips += u64::from(skipped);
@@ -373,6 +394,12 @@ impl Profiler {
 
     pub(crate) fn record_stale_script_skip(&mut self) {
         self.stale_script_skips += 1;
+    }
+
+    pub(crate) fn record_orphan_scan(&mut self, entries: usize) {
+        self.orphan_scans += 1;
+        self.orphan_entries += entries as u64;
+        self.orphan_peak = self.orphan_peak.max(entries);
     }
 
     pub(crate) fn record_script_visit(&mut self, pending: bool, goto: bool) {

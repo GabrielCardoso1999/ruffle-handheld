@@ -22,6 +22,7 @@ mod custom_event;
 mod gl_backend;
 mod keycodes;
 mod navigator;
+mod runtime;
 mod trace;
 mod ui_backend;
 use custom_event::RuffleEvent;
@@ -32,7 +33,7 @@ use ruffle_core::{
     backend::navigator::OwnedFuture,
     events::{LogicalKey, MouseButton as RMouseBtn, PlayerEvent},
     tag_utils::SwfMovie,
-    Player, PlayerBuilder, ViewportDimensions,
+    Player, PlayerBuilder, PlayerRuntime, ViewportDimensions,
 };
 use url::Url;
 
@@ -161,6 +162,19 @@ struct Opt {
     /// Override script timeout in seconds (otherwise use SWF ScriptLimits, then 15).
     #[clap(long = "script-timeout", value_parser = clap::value_parser!(u64).range(1..))]
     script_timeout: Option<u64>,
+
+    /// Override automatic AIR descriptor detection: flash_player or air.
+    #[clap(long, value_parser = parse_player_runtime)]
+    runtime: Option<PlayerRuntime>,
+
+    /// Expose an empty GameInput device list; use =false to disable compatibility mode.
+    #[clap(long, action = clap::ArgAction::Set, default_value_t = true,
+        num_args = 0..=1, default_missing_value = "true", require_equals = true)]
+    empty_game_input: bool,
+}
+
+fn parse_player_runtime(value: &str) -> Result<PlayerRuntime, String> {
+    value.parse().map_err(|_| "Expected flash_player or air".to_string())
 }
 
 //const TARGET_FPS: u64 = 60; // 目标帧率
@@ -171,6 +185,16 @@ const TRIGGER_RELEASE_THRESHOLD:i16 = 0x5000;  // 释放阈值（必须 <= PRESS
 #[tokio::main]
 async fn main() -> Result<(), String> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+
+    // Core script and loading errors use tracing rather than log.
+    let subscriber = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env()
+            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")))
+        .with_ansi(false)
+        .with_writer(std::io::stderr)
+        .finish();
+    tracing::subscriber::set_global_default(subscriber)
+        .map_err(|error| format!("Unable to initialize core logging: {error}"))?;
 
     // 创建 System 实例并刷新系统信息
     let mut system = System::new_all();
@@ -190,6 +214,13 @@ async fn main() -> Result<(), String> {
     let opt: Opt = Opt::parse();
     let swf_path = opt.swf.canonicalize().unwrap_or_else(|_| opt.swf.clone());
     let path = swf_path.to_str().unwrap();
+    let runtime = opt
+        .runtime
+        .unwrap_or_else(|| runtime::detect_runtime(&swf_path));
+    println!(
+        "Runtime: {runtime} ({})",
+        if opt.runtime.is_some() { "command line" } else { "auto" }
+    );
 
     let swf_name = opt
         .swf
@@ -216,8 +247,17 @@ async fn main() -> Result<(), String> {
     };
 
     let gl_attr = video_subsystem.gl_attr();
-    gl_attr.set_context_profile(GLProfile::Core);
-    gl_attr.set_context_version(4, 1);
+    // The renderer uses GLSL ES 3.00. Request the matching API instead of
+    // desktop GL 4.1, which older WSLg/Mesa drivers may not support.
+    gl_attr.set_context_profile(GLProfile::GLES);
+    gl_attr.set_context_version(3, 0);
+    // SDL chooses the framebuffer configuration when creating the window.
+    gl_attr.set_double_buffer(true);
+    gl_attr.set_stencil_size(8);
+    gl_attr.set_red_size(8);
+    gl_attr.set_green_size(8);
+    gl_attr.set_blue_size(8);
+    gl_attr.set_alpha_size(8);
 
     let window = video_subsystem
         .window("Ruffle SDL2 Player", width, height)
@@ -225,19 +265,12 @@ async fn main() -> Result<(), String> {
         .build()
         .map_err(|e| e.to_string())?;
 
-    log::info!("gl_create_context 1");
-
-    // 设置 framebuffer 属性（非常重要！）
-    //gl_attr.set_double_buffer(true);
-    //gl_attr.set_depth_size(24);
-    gl_attr.set_stencil_size(8);
-    gl_attr.set_red_size(8);
-    gl_attr.set_green_size(8);
-    gl_attr.set_blue_size(8);
-    gl_attr.set_alpha_size(8);
-
-    let _gl_context = window.gl_create_context().map_err(|e| e.to_string())?;
-    log::info!("gl_create_context 2");
+    let _gl_context = window.gl_create_context().map_err(|e| {
+        format!(
+            "Could not create OpenGL ES 3.0 context (SDL video driver: {}): {e}",
+            video_subsystem.current_video_driver()
+        )
+    })?;
     window
         .gl_make_current(&_gl_context)
         .map_err(|e| e.to_string())?;
@@ -284,10 +317,11 @@ async fn main() -> Result<(), String> {
             LinuxNavigatorInterface,
         );
 
-        let ui_backend = SdlUiBackend::new();
+        let ui_backend = SdlUiBackend::new(opt.empty_game_input);
         let cjk_font_names = ui_backend.cjk_font_names();
 
-        let mut builder = PlayerBuilder::new().with_ui(ui_backend);
+        let mut builder = PlayerBuilder::new().with_ui(ui_backend)
+            .with_player_runtime(runtime);
         if let Some(seconds) = opt.script_timeout {
             builder = builder.with_max_execution_duration(Duration::from_secs(seconds));
         }

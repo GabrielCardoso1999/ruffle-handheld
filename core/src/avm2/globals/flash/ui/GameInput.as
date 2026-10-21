@@ -3,9 +3,7 @@ package flash.ui {
 
     [API("688")]
     public final class GameInput extends EventDispatcher {
-        public static function get isSupported():Boolean {
-            return false;
-        }
+        public static native function get isSupported():Boolean;
 
         public static function get numDevices():int {
             return 0;

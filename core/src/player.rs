@@ -2477,6 +2477,11 @@ impl Player {
 
             Self::run_actions(context);
 
+            let scan_gc_debt = context.orphan_manager.take_scan_gc_debt();
+            if scan_gc_debt != 0 {
+                context.gc().metrics().add_debt(scan_gc_debt);
+            }
+
             rval
         });
         let actions_finished = started.map(|_| Instant::now());

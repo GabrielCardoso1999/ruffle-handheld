@@ -94,16 +94,67 @@ fn script_registration_reparenting_and_removal_invalidate_negative_ancestors() {
             branch.replace_at_depth(context, scripted.into(), 2);
             parent.run_frame_scripts_if_needed(context);
             assert_eq!(marker(context, scripted), 2);
+            assert!(!parent.may_have_frame_script_work());
 
             let destination = clip(context);
             assert!(!destination.may_have_frame_script_work());
             branch.remove_child(context, scripted.into());
             assert!(!parent.may_have_frame_script_work());
             destination.replace_at_depth(context, scripted.into(), 1);
+            assert!(!destination.may_have_frame_script_work());
+            // Reparenting an already-executed script does not rerun it, but
+            // subsequently queued work must invalidate its new ancestors.
+            scripted.set_last_queued_script_frame(None);
+            scripted.set_has_pending_script(true);
             assert!(destination.may_have_frame_script_work());
+            destination.run_frame_scripts_if_needed(context);
+            assert_eq!(marker(context, scripted), 2);
             scripted.register_frame_script(1, None, context);
             assert!(!destination.may_have_frame_script_work());
         });
+}
+
+#[test]
+fn cached_inactive_branch_wakes_on_frame_advance_and_revisit() {
+    for enabled in [false, true] {
+        player()
+            .lock()
+            .unwrap()
+            .mutate_with_update_context(|context| {
+                context.avm2.timeline_script_cache_enabled = enabled;
+                let parent = clip(context);
+                let child = clip(context);
+                parent.replace_at_depth(context, child.into(), 1);
+                for frame in [1, 2] {
+                    let callable = script(context, frame as u8, false);
+                    child.register_frame_script(frame, Some(callable), context);
+                }
+                parent.run_frame_scripts_if_needed(context);
+                assert_eq!(marker(context, child), 1);
+                assert!(!parent.may_have_frame_script_work());
+
+                *context.frame_phase = FramePhase::Construct;
+                child.construct_frame(context);
+                assert!(child.has_pending_script());
+                assert!(!parent.may_have_frame_script_work());
+                // Changing the queued frame must wake a branch whose pending flag
+                // was already true because of a repeated construction pass.
+                child.set_current_frame(2);
+                child.set_queued_script_frame(2);
+                assert!(parent.may_have_frame_script_work());
+                parent.run_frame_scripts_if_needed(context);
+                assert_eq!(marker(context, child), 2);
+                assert!(!parent.may_have_frame_script_work());
+
+                child.set_current_frame(1);
+                child.set_queued_script_frame(1);
+                child.set_last_queued_script_frame(None);
+                child.check_has_pending_script();
+                assert!(parent.may_have_frame_script_work());
+                parent.run_frame_scripts_if_needed(context);
+                assert_eq!(marker(context, child), 1);
+            });
+    }
 }
 
 #[test]
@@ -139,6 +190,7 @@ fn nested_goto_runs_dynamically_replaced_script_cleanup_with_and_without_cache()
             .unwrap()
             .mutate_with_update_context(|context| {
                 context.avm2.timeline_script_cache_enabled = enabled;
+                context.avm2.timeline_construct_cache_enabled = enabled;
                 let clip = clip(context);
                 let stage = context.stage;
                 stage.replace_at_depth(context, clip.into(), 1);
@@ -186,9 +238,11 @@ fn stale_local_script_preserves_queued_goto_and_loader_remains_conservative() {
             let mut activation = Avm2Activation::from_nothing(context);
             let loader = LoaderDisplay::empty(&mut activation, movie);
             assert!(loader.may_have_frame_script_work());
+            assert!(loader.may_have_construct_frame_work());
             let button =
                 crate::display_object::avm2_button::Avm2Button::empty_button(activation.context);
             assert!(button.may_have_frame_script_work());
+            assert!(button.may_have_construct_frame_work());
         });
 }
 
@@ -214,4 +268,159 @@ fn original_render_snapshot_keeps_removed_script_child_in_execution_order() {
             assert_eq!(marker(context, second), 2);
             assert!(!parent.may_have_frame_script_work());
         });
+}
+
+#[test]
+fn quiet_construct_branch_wakes_for_unallocated_child_and_reparenting() {
+    for enabled in [false, true] {
+        player()
+            .lock()
+            .unwrap()
+            .mutate_with_update_context(|context| {
+                context.avm2.timeline_construct_cache_enabled = enabled;
+                *context.frame_phase = FramePhase::Construct;
+                let parent = clip(context);
+                let mut branch = clip(context);
+                parent.replace_at_depth(context, branch.into(), 1);
+                assert!(!parent.may_have_construct_frame_work());
+
+                let child = MovieClip::new(context.root_swf.clone(), context.gc());
+                child.set_cur_preload_frame(2);
+                child.set_current_frame(1);
+                branch.replace_at_depth(context, child.into(), 1);
+                assert!(parent.may_have_construct_frame_work());
+
+                let destination = clip(context);
+                assert!(!destination.may_have_construct_frame_work());
+                branch.remove_child(context, child.into());
+                destination.replace_at_depth(context, child.into(), 1);
+                assert!(!parent.may_have_construct_frame_work());
+                assert!(destination.may_have_construct_frame_work());
+                destination.construct_frame_if_needed(context);
+                assert!(child.object2().is_some());
+                assert!(child.0.initialized());
+                assert!(!destination.may_have_construct_frame_work());
+            });
+    }
+}
+
+#[test]
+fn quiet_construct_branch_synchronizes_scripts_across_frame_changes_and_removal() {
+    for enabled in [false, true] {
+        player()
+            .lock()
+            .unwrap()
+            .mutate_with_update_context(|context| {
+                context.avm2.timeline_construct_cache_enabled = enabled;
+                *context.frame_phase = FramePhase::Construct;
+                let parent = clip(context);
+                let child = clip(context);
+                parent.replace_at_depth(context, child.into(), 1);
+                let callable = script(context, 1, false);
+                child.register_frame_script(1, Some(callable), context);
+                parent.construct_frame_if_needed(context);
+                parent.run_frame_scripts_if_needed(context);
+                assert_eq!(marker(context, child), 1);
+
+                // A repeated construct requeues the flag but not an executed script.
+                assert!(parent.may_have_construct_frame_work());
+                parent.construct_frame_if_needed(context);
+                assert!(!parent.may_have_construct_frame_work());
+                set(context, child, "marker", 0.into());
+                parent.run_frame_scripts_if_needed(context);
+                assert_eq!(marker(context, child), 0);
+
+                child.set_current_frame(2);
+                child.set_queued_script_frame(2);
+                child.set_last_queued_script_frame(None);
+                assert!(parent.may_have_construct_frame_work());
+                parent.construct_frame_if_needed(context);
+                assert!(!child.has_pending_script());
+                assert!(!parent.may_have_construct_frame_work());
+
+                child.set_current_frame(1);
+                child.set_queued_script_frame(1);
+                assert!(parent.may_have_construct_frame_work());
+                parent.construct_frame_if_needed(context);
+                parent.run_frame_scripts_if_needed(context);
+                assert_eq!(marker(context, child), 1);
+                parent.construct_frame_if_needed(context);
+                assert!(!parent.may_have_construct_frame_work());
+
+                child.register_frame_script(1, None, context);
+                assert!(parent.may_have_construct_frame_work());
+                parent.construct_frame_if_needed(context);
+                assert!(!child.has_pending_script());
+                assert!(!parent.may_have_construct_frame_work());
+            });
+    }
+}
+
+#[test]
+fn quiet_construct_branch_does_not_skip_or_reorder_goto_broadcasts() {
+    for enabled in [false, true] {
+        player()
+            .lock()
+            .unwrap()
+            .mutate_with_update_context(|context| {
+                context.avm2.timeline_construct_cache_enabled = enabled;
+                let target = clip(context);
+                let constructed_observer = clip(context);
+                let exit_observer = clip(context);
+                for (observer, event, value) in [
+                    (constructed_observer, "frameConstructed", 1),
+                    (exit_observer, "frameConstructed", 1),
+                    (exit_observer, "exitFrame", 2),
+                ] {
+                    let event = AvmString::new_utf8(context.gc(), event);
+                    let receiver = observer.object2().unwrap();
+                    let callable = crate::avm2::test_utils::bound_marker_handler(
+                        context,
+                        value,
+                        receiver.into(),
+                    );
+                    let mut activation = Avm2Activation::from_nothing(context);
+                    crate::avm2::globals::flash::events::event_dispatcher::add_event_listener(
+                        &mut activation,
+                        receiver.into(),
+                        &[event.into(), callable.into(), false.into(), 0.into()],
+                    )
+                    .unwrap();
+                }
+                assert!(!target.may_have_construct_frame_work());
+                assert!(!constructed_observer.may_have_construct_frame_work());
+                assert!(!exit_observer.may_have_construct_frame_work());
+                for _ in 0..3 {
+                    set(context, constructed_observer, "marker", 0.into());
+                    set(context, exit_observer, "marker", 0.into());
+                    target.goto_frame(context, 1, true);
+                    assert_eq!(marker(context, constructed_observer), 1);
+                    assert_eq!(marker(context, exit_observer), 2);
+                }
+            });
+    }
+}
+
+#[test]
+fn quiet_construct_branch_wakes_for_implicit_loop_transition() {
+    for enabled in [false, true] {
+        player()
+            .lock()
+            .unwrap()
+            .mutate_with_update_context(|context| {
+                context.avm2.timeline_construct_cache_enabled = enabled;
+                *context.frame_phase = FramePhase::Construct;
+                let parent = clip(context);
+                let child = clip(context);
+                child.set_cur_preload_frame(2);
+                parent.replace_at_depth(context, child.into(), 1);
+                assert!(!parent.may_have_construct_frame_work());
+                child.run_goto(context, 1, true);
+                assert!(child.0.loop_queued());
+                assert!(parent.may_have_construct_frame_work());
+                parent.construct_frame_if_needed(context);
+                assert!(!child.0.loop_queued());
+                assert!(!parent.may_have_construct_frame_work());
+            });
+    }
 }

@@ -107,6 +107,22 @@ pub(crate) fn frame_marker_script<'gc>(
     .into()
 }
 
+/// Event listeners invoke unbound functions with the global as `this`.
+pub(crate) fn bound_marker_handler<'gc>(
+    context: &mut UpdateContext<'gc>,
+    marker: u8,
+    receiver: Object<'gc>,
+) -> Object<'gc> {
+    let callable = frame_marker_script(context, marker, false);
+    let method = callable
+        .as_function_object()
+        .unwrap()
+        .executable()
+        .as_method();
+    let scope = ScopeChain::new(context.avm2.stage_domain());
+    FunctionObject::from_method(context, method, scope, Some(receiver.into()), None).into()
+}
+
 /// A class whose inherited/own slots use the same lazy type metadata as ABC
 /// traits. It deliberately leaves PropertyClass resolution to the runtime.
 pub(crate) fn slot_class_fixture<'gc>(

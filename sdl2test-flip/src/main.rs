@@ -19,6 +19,7 @@ use sdl2::controller::{Button, Axis};
 use ruffle_render::backend::RenderBackend;
 mod navigator;
 mod keycodes;
+mod runtime;
 mod trace;
 mod custom_event;
 mod ui_backend;
@@ -32,7 +33,7 @@ use ruffle_core::{
     backend::navigator::OwnedFuture,
     events::{MouseButton as RMouseBtn, PlayerEvent, LogicalKey},
     tag_utils::SwfMovie,
-    Player, PlayerBuilder, ViewportDimensions,
+    Player, PlayerBuilder, PlayerRuntime, ViewportDimensions,
 };
 
 use ruffle_core::backend::audio::NullAudioBackend;
@@ -175,9 +176,19 @@ struct Opt {
     #[clap(long = "script-timeout", value_parser = clap::value_parser!(u64).range(1..))]
     script_timeout: Option<u64>,
 
+    /// Override automatic AIR descriptor detection: flash_player or air.
+    #[clap(long, value_parser = parse_player_runtime)]
+    runtime: Option<PlayerRuntime>,
+
+    /// Expose an empty GameInput device list; use =false to disable compatibility mode.
+    #[clap(long, action = clap::ArgAction::Set, default_value_t = true,
+        num_args = 0..=1, default_missing_value = "true", require_equals = true)]
+    empty_game_input: bool,
 }
 
-
+fn parse_player_runtime(value: &str) -> Result<PlayerRuntime, String> {
+    value.parse().map_err(|_| "Expected flash_player or air".to_string())
+}
 
 //const TARGET_FPS: u64 = 60; // 目标帧率  
 const FRAME_TIME: Duration = Duration::from_nanos(16_666_667);
@@ -194,6 +205,13 @@ async fn main() -> Result<(), String> {
     let opt: Opt = Opt::parse();
     let swf_path = opt.swf.canonicalize().unwrap_or_else(|_| opt.swf.clone());
     let path = swf_path.to_str().unwrap();
+    let runtime = opt
+        .runtime
+        .unwrap_or_else(|| runtime::detect_runtime(&swf_path));
+    println!(
+        "Runtime: {runtime} ({})",
+        if opt.runtime.is_some() { "command line" } else { "auto" }
+    );
 
     let swf_name = opt
         .swf
@@ -272,10 +290,11 @@ async fn main() -> Result<(), String> {
 		    LinuxNavigatorInterface,
 		);
 
-		let ui_backend = SdlUiBackend::new();
+		let ui_backend = SdlUiBackend::new(opt.empty_game_input);
         let cjk_font_names = ui_backend.cjk_font_names();
 
-        let mut builder = PlayerBuilder::new().with_ui(ui_backend);
+        let mut builder = PlayerBuilder::new().with_ui(ui_backend)
+            .with_player_runtime(runtime);
         if let Some(seconds) = opt.script_timeout {
             builder = builder.with_max_execution_duration(Duration::from_secs(seconds));
         }

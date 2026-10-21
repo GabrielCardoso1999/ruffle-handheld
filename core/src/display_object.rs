@@ -2296,17 +2296,39 @@ pub trait TDisplayObject<'gc>:
     ///    as properties on the class
     fn construct_frame(self, _context: &mut UpdateContext<'gc>) {}
 
-    /// Only these leaf implementations have no work after their AVM2 object
-    /// exists. Buttons and containers still execute their complete lifecycle.
+    /// Check for branches whose construction has already completed and whose
+    /// pending-script flags are synchronized. Special containers stay conservative.
+    #[no_dynamic]
+    fn may_have_construct_frame_work(self) -> bool {
+        match self.into() {
+            DisplayObject::MovieClip(clip) => clip.may_have_construct_frame_work(),
+            DisplayObject::Graphic(_)
+            | DisplayObject::MorphShape(_)
+            | DisplayObject::Text(_)
+            | DisplayObject::EditText(_)
+            | DisplayObject::Video(_) => self.object2().is_none(),
+            _ => true,
+        }
+    }
+
+    /// Skip completed leaves and quiet MovieClip branches. Broadcasts and
+    /// explicit construction calls retain their existing lifecycle ordering.
     #[no_dynamic]
     fn construct_frame_if_needed(self, context: &mut UpdateContext<'gc>) {
         let object: DisplayObject<'gc> = self.into();
         let leaf = matches!(object, DisplayObject::Graphic(_) | DisplayObject::MorphShape(_)
             | DisplayObject::Text(_) | DisplayObject::EditText(_) | DisplayObject::Video(_));
         let allocated = if leaf || context.avm2.profiler.is_some() { self.object2().is_some() } else { false };
-        let skip = leaf && allocated;
+        let skip_tree = context.avm2.timeline_construct_cache_enabled
+            && matches!(object, DisplayObject::MovieClip(_))
+            && !self.may_have_construct_frame_work();
+        let skip = (leaf && allocated) || skip_tree;
         if let Some(profile) = &context.avm2.profiler {
-            profile.borrow_mut().record_construct_visit(skip, !allocated);
+            let mut profile = profile.borrow_mut();
+            profile.record_construct_visit(leaf && allocated, !allocated);
+            if skip_tree {
+                profile.record_construct_tree_skip();
+            }
         }
         if !skip { self.construct_frame(context); }
     }
@@ -2406,15 +2428,15 @@ pub trait TDisplayObject<'gc>:
         }
     }
 
-    /// Invalidate structural script summaries before changing this node's children
-    /// or registering a script. Button/loader branches are always conservative,
+    /// Invalidate script and construction summaries when children or local work change.
+    /// Button/loader branches are always conservative,
     /// so their nonstandard child/parent relationships cannot hide work.
     #[no_dynamic]
-    fn invalidate_frame_script_work(self) {
+    fn invalidate_timeline_work(self) {
         let mut node: Option<DisplayObject<'gc>> = Some(self.into());
         while let Some(current) = node {
             if let Some(clip) = current.as_movie_clip() {
-                clip.clear_frame_script_work_cache();
+                clip.clear_timeline_work_caches();
             }
             node = current.parent();
         }

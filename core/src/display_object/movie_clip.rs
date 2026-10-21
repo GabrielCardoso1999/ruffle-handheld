@@ -210,9 +210,13 @@ pub struct MovieClipData<'gc> {
 
     has_pending_script: Cell<bool>,
 
-    /// Structural summary only; never used to skip construction or broadcasts.
+    /// Pending frame-script work in this branch; never skips construction or broadcasts.
     /// No GC references or render-list snapshots are retained by this cache.
     frame_script_work: Cell<Option<bool>>,
+
+    /// A negative construction-work summary, with the same invalidation tree
+    /// as frame_script_work. Retains no objects or child-list snapshots.
+    construct_frame_quiet: Cell<bool>,
 
     /// Force enable button mode, which causes all mouse-related events to
     /// trigger on this clip rather than any input-eligible children.
@@ -259,6 +263,7 @@ impl<'gc> MovieClipData<'gc> {
             queued_script_frame: Cell::new(0),
             has_pending_script: Cell::new(false),
             frame_script_work: Cell::new(None),
+            construct_frame_quiet: Cell::new(false),
             queued_goto_frame: Cell::new(None),
             drop_target: Lock::new(None),
             queued_tags: Default::default(),
@@ -385,7 +390,7 @@ impl<'gc> MovieClip<'gc> {
         is_root: bool,
         loader_info: Option<LoaderInfoObject<'gc>>,
     ) {
-        self.invalidate_frame_script_work();
+        self.invalidate_timeline_work();
         let write = Gc::write(context.gc(), self.0);
         let movie =
             movie.unwrap_or_else(|| Arc::new(SwfMovie::empty(write.movie().version(), None)));
@@ -834,8 +839,36 @@ impl<'gc> MovieClip<'gc> {
         self.0.has_pending_script.get()
     }
 
-    pub(crate) fn clear_frame_script_work_cache(self) {
+    pub(crate) fn clear_timeline_work_caches(self) {
         self.0.frame_script_work.set(None);
+        self.0.construct_frame_quiet.set(false);
+    }
+
+    pub(crate) fn may_have_construct_frame_work(self) -> bool {
+        if self.0.construct_frame_quiet.get() {
+            return false;
+        }
+        // Keep loading/constructing clips conservative. Even an allocated
+        // object may still be waiting for its super constructor to run.
+        if self.0.object2.get().is_none()
+            || !self.0.initialized()
+            || !self.0.shared.get().swf.movie.is_action_script_3()
+            || self.0.loop_queued()
+            || self.has_pending_script() != self.has_frame_script(self.current_frame())
+        {
+            return true;
+        }
+        let work = self
+            .0
+            .cell
+            .borrow()
+            .container
+            .iter_render_list()
+            .any(|child| child.may_have_construct_frame_work());
+        if !work {
+            self.0.construct_frame_quiet.set(true);
+        }
+        work
     }
 
     pub(crate) fn may_have_frame_script_work(self) -> bool {
@@ -843,8 +876,7 @@ impl<'gc> MovieClip<'gc> {
             return work;
         }
         let data = self.0.cell.borrow();
-        let work = self.0.queued_goto_frame.get().is_some()
-            || data.frame_scripts.iter().any(Option::is_some)
+        let work = self.has_local_frame_script_work()
             || data
                 .container
                 .iter_render_list()
@@ -854,7 +886,9 @@ impl<'gc> MovieClip<'gc> {
     }
 
     pub fn set_has_pending_script(self, value: bool) {
-        self.0.has_pending_script.set(value);
+        if self.0.has_pending_script.replace(value) != value {
+            self.invalidate_timeline_work();
+        }
     }
 
     pub fn last_queued_script_frame(self) -> Option<FrameNumber> {
@@ -862,7 +896,25 @@ impl<'gc> MovieClip<'gc> {
     }
 
     pub fn set_last_queued_script_frame(self, frame: Option<FrameNumber>) {
+        let had_work = self.has_local_frame_script_work();
         self.0.last_queued_script_frame.set(frame);
+        if had_work != self.has_local_frame_script_work() {
+            self.invalidate_timeline_work();
+        }
+    }
+
+    fn has_local_frame_script_work(self) -> bool {
+        self.0.queued_goto_frame.get().is_some()
+            || (self.has_pending_script()
+                && self.last_queued_script_frame() != Some(self.0.queued_script_frame.get()))
+    }
+
+    fn set_queued_script_frame(self, frame: FrameNumber) {
+        let had_work = self.has_local_frame_script_work();
+        self.0.queued_script_frame.set(frame);
+        if had_work != self.has_local_frame_script_work() {
+            self.invalidate_timeline_work();
+        }
     }
 
     pub fn set_programmatically_played(self) {
@@ -933,7 +985,7 @@ impl<'gc> MovieClip<'gc> {
                 // On all other versions, as well as in SWFv9 for gotos not to
                 // the current frame, the goto is properly queued.
 
-                self.invalidate_frame_script_work();
+                self.invalidate_timeline_work();
                 self.0.queued_goto_frame.set(Some(frame));
 
                 // If we have a frame script on that frame, add ourselves to the
@@ -970,7 +1022,9 @@ impl<'gc> MovieClip<'gc> {
     fn no_op_goto(self, context: &mut UpdateContext<'gc>) {
         if self.movie().is_action_script_3() {
             // Despite not running, the goto still overwrites the currently enqueued frame.
-            self.0.queued_goto_frame.set(None);
+            if self.0.queued_goto_frame.take().is_some() {
+                self.invalidate_timeline_work();
+            }
             // Pretend we actually did a goto, but don't do anything.
             run_inner_goto_frame(context, &[], self);
         }
@@ -1165,7 +1219,13 @@ impl<'gc> MovieClip<'gc> {
 
     /// This sets the current frame of this MovieClip to a given number.
     pub fn set_current_frame(self, current_frame: FrameNumber) {
-        self.0.current_frame.set(current_frame);
+        // A quiet ancestor implies that this MovieClip is quiet too. Once
+        // invalidated, intermediate frames of the same goto need no more walks.
+        if self.0.current_frame.replace(current_frame) != current_frame
+            && self.0.construct_frame_quiet.get()
+        {
+            self.invalidate_timeline_work();
+        }
     }
 
     /// The amount of frames loaded in this movieclip.
@@ -1401,7 +1461,7 @@ impl<'gc> MovieClip<'gc> {
 
                 // AS3 removals need to happen before frame advance (see below)
                 if !is_action_script_3 {
-                    self.0.increment_current_frame();
+                    self.set_current_frame(self.current_frame() + 1);
                 }
             }
             NextFrame::First => return self.run_goto(context, 1, true),
@@ -1498,10 +1558,10 @@ impl<'gc> MovieClip<'gc> {
         }
 
         if matches!(next_frame, NextFrame::Next) && is_action_script_3 {
-            self.0.increment_current_frame();
+            self.set_current_frame(self.current_frame() + 1);
         }
 
-        self.0.queued_script_frame.set(self.0.current_frame.get());
+        self.set_queued_script_frame(self.0.current_frame.get());
         if self.last_queued_script_frame() != Some(self.0.current_frame.get()) {
             // We explicitly clear this variable since AS3 may later GOTO back
             // to the already-ran frame. Since the frame number *has* changed
@@ -1686,7 +1746,7 @@ impl<'gc> MovieClip<'gc> {
             // when rewinding. We don't actually remove children yet because
             // otherwise AS3 can observe byproducts of the rewinding process.
             self.0.tag_stream_pos.set(0);
-            self.0.current_frame.set(0);
+            self.set_current_frame(0);
 
             true
         } else {
@@ -1703,6 +1763,7 @@ impl<'gc> MovieClip<'gc> {
         }
 
         if is_implicit {
+            self.invalidate_timeline_work();
             self.0.set_loop_queued();
         }
 
@@ -1719,7 +1780,7 @@ impl<'gc> MovieClip<'gc> {
 
         let mut reader = data.read_from(frame_pos);
         while self.current_frame() < clamped_frame && !reader.get_ref().is_empty() {
-            self.0.increment_current_frame();
+            self.set_current_frame(self.current_frame() + 1);
             frame_pos = reader.get_ref().as_ptr() as u64 - tag_stream_start;
 
             let tag_callback = |reader: &mut _, tag_code, _tag_len| {
@@ -1878,7 +1939,7 @@ impl<'gc> MovieClip<'gc> {
         // Note that this only happens if the frame exists and is loaded;
         // e.g. gotoAndStop(9999) displays the final frame, but actions don't run!
         if hit_target_frame {
-            self.0.decrement_current_frame();
+            self.set_current_frame(self.current_frame() - 1);
             self.0.tag_stream_pos.set(frame_pos);
             // If we changed frames, then trigger any sounds in our target frame.
             // However, if we executed a 'no-op goto' (start and end frames are the same),
@@ -1891,7 +1952,7 @@ impl<'gc> MovieClip<'gc> {
                 self.movie().is_action_script_3(),
             );
         } else {
-            self.0.current_frame.set(clamped_frame);
+            self.set_current_frame(clamped_frame);
         }
 
         // Finally, run frames for children that are placed on this frame.
@@ -2169,7 +2230,7 @@ impl<'gc> MovieClip<'gc> {
         callable: Option<Avm2Object<'gc>>,
         context: &mut UpdateContext<'gc>,
     ) {
-        self.invalidate_frame_script_work();
+        self.invalidate_timeline_work();
         let current_frame = self.current_frame();
 
         let write = unlock!(Gc::write(context.gc(), self.0), MovieClipData, cell);
@@ -2227,7 +2288,7 @@ impl<'gc> MovieClip<'gc> {
             //
             // We also have to reset the frame number as this emits AS3 events.
             let to_frame = self.current_frame();
-            self.0.current_frame.set(from_frame);
+            self.set_current_frame(from_frame);
 
             let child = self.child_by_depth(depth);
             if let Some(child) = child {
@@ -2240,7 +2301,7 @@ impl<'gc> MovieClip<'gc> {
                 removed_frame_scripts.push(child);
             }
 
-            self.0.current_frame.set(to_frame);
+            self.set_current_frame(to_frame);
         }
         Ok(())
     }
@@ -2517,6 +2578,7 @@ impl<'gc> MovieClip<'gc> {
 
         let goto_frame = self.0.queued_goto_frame.take();
         if let Some(frame) = goto_frame {
+            self.invalidate_timeline_work();
             self.goto_frame_now(context, frame);
 
             // In SWFv10+, the `goto_frame_now` above will trigger an inner goto
@@ -2889,7 +2951,7 @@ impl<'gc> TDisplayObjectContainer<'gc> for MovieClip<'gc> {
     }
 
     fn raw_container_mut(&self, mc: &Mutation<'gc>) -> RefMut<'_, ChildContainer<'gc>> {
-        self.invalidate_frame_script_work();
+        self.invalidate_timeline_work();
         let write = unlock!(Gc::write(mc, self.0), MovieClipData, cell);
         RefMut::map(write.borrow_mut(), |r| &mut r.container)
     }
@@ -3312,16 +3374,6 @@ impl<'gc> MovieClipData<'gc> {
 
     fn current_frame(&self) -> FrameNumber {
         self.current_frame.get()
-    }
-
-    fn increment_current_frame(&self) {
-        let frame = self.current_frame.get();
-        self.current_frame.set(frame + 1);
-    }
-
-    fn decrement_current_frame(&self) {
-        let frame = self.current_frame.get();
-        self.current_frame.set(frame - 1);
     }
 
     fn header_frames(&self) -> FrameNumber {
