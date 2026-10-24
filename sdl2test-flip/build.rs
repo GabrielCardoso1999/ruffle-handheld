@@ -1,5 +1,7 @@
 use std::env;
 fn main() {
+    println!("cargo:rerun-if-changed=c_src/egl_drm.c");
+    println!("cargo:rerun-if-changed=../c_inc");
 
     let target = env::var("TARGET").unwrap();
     if target.contains("aarch64-unknown-linux-gnu") {

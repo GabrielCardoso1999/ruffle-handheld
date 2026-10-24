@@ -54,8 +54,18 @@ use ruffle_core::font::DefaultFont;
 
 extern "C" {
     fn make_current();
-    fn display_output_flip();
+    fn prepare_output_flip() -> i32;
+    fn display_output_flip() -> i32;
     fn clean();
+}
+
+// Declared before GL resources so those are dropped while EGL is still current.
+struct DrmDisplay;
+
+impl Drop for DrmDisplay {
+    fn drop(&mut self) {
+        unsafe { clean() };
+    }
 }
 
 // type GetGlFun =
@@ -238,6 +248,7 @@ async fn main() -> Result<(), String> {
     };
 
     unsafe {make_current();}
+    let _drm_display = DrmDisplay;
     let egl = unsafe { khronos_egl::DynamicInstance::<khronos_egl::EGL1_4>::load_required().expect("load EGL1.4 err") };
     
 
@@ -738,6 +749,10 @@ async fn main() -> Result<(), String> {
             if let Some(player) = playerbox.as_ref() {
                 if let Ok(mut player) = player.player.lock() {
 
+                    if unsafe { prepare_output_flip() } != 0 {
+                        return Err("Failed waiting for DRM page flip".into());
+                    }
+
                     if use_mouse
                     {
                         //println!("render_mouse mouse_x: {}, mouse_y:{}", mouse_x, mouse_y);
@@ -748,7 +763,9 @@ async fn main() -> Result<(), String> {
                         player.render();
                     }
 
-					unsafe {display_output_flip();}
+                    if unsafe { display_output_flip() } != 0 {
+                        return Err("Failed presenting DRM frame".into());
+                    }
                 }
             }
         }
@@ -772,8 +789,6 @@ async fn main() -> Result<(), String> {
             sleep(wait_duration);
         }
     }
-
-    unsafe { clean() };
 
     Ok(())
 }

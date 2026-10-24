@@ -9,6 +9,10 @@
 #include <fcntl.h>
 #include <errno.h>
 #include <assert.h>
+#include <poll.h>
+#include <stdint.h>
+#include <string.h>
+#include <unistd.h>
 struct gbm_device *gbm_device;
 struct gbm_surface *gbm_surface;
 int g_device_fd;
@@ -24,7 +28,10 @@ EGLContext egl_context;
 EGLSurface egl_surface;
 
 // 全局或上下文结构体中的状态变量
-static struct gbm_bo *s_previous_bo = NULL;
+// Both buffers remain locked while KMS may read them. The flip event
+// retires the old scanout; it does not retire the newly displayed buffer.
+static struct gbm_bo *s_current_bo = NULL;
+static struct gbm_bo *s_next_bo = NULL;
 static int s_page_flip_pending = 0;
 
 /**
@@ -39,13 +46,19 @@ static void page_flip_handler(int fd, unsigned int frame,
                               unsigned int sec, unsigned int usec,
                               void *user_data)
 {
-    // 1.在buffer上屏之后，此时 GPU 已经不再读取它，可以安全归还给 GBM 缓冲池。
-    if (s_previous_bo != NULL) {
-        gbm_surface_release_buffer(gbm_surface, s_previous_bo);
-        s_previous_bo = NULL;
+    (void)fd;
+    (void)frame;
+    (void)sec;
+    (void)usec;
+    (void)user_data;
+    if (s_next_bo != NULL) {
+        struct gbm_bo *retired_bo = s_current_bo;
+        s_current_bo = s_next_bo;
+        s_next_bo = NULL;
+        if (retired_bo != NULL) {
+            gbm_surface_release_buffer(gbm_surface, retired_bo);
+        }
     }
-
-    // 2. 清除 pending 标志，允许主循环提交新帧
     s_page_flip_pending = 0;
 
     // (可选) 计算精确帧间隔用于性能监控
@@ -201,6 +214,7 @@ void * get_gbm_surface()
 // 销毁回调：当 GBM BO 被释放时，自动清理关联的 FB
 static void fb_destroy_callback(struct gbm_bo *bo, void *data)
 {
+    (void)bo;
     uint32_t fb_id = (uint32_t)(uintptr_t)data;
 
     if (fb_id > 0) {
@@ -240,126 +254,113 @@ uint32_t get_or_create_fb(struct gbm_bo *bo)
 
     return fb_id;
 }
-int firstFrame=1;
-void display_output_flip()
+// Drain the previous flip before rendering, not just before eglSwapBuffers:
+// a two-buffer GBM surface needs its retired buffer back to draw the next frame.
+int prepare_output_flip(void)
 {
-    if(firstFrame)
-    {
-        eglSwapBuffers(display, egl_surface);
-        struct gbm_bo *bo = gbm_surface_lock_front_buffer(gbm_surface);
-        uint32_t fb = get_or_create_fb(bo);
-
-        if(drmModeSetCrtc(g_device_fd, crtc->crtc_id, fb, 0, 0,
-                    &connector->connector_id, 1, &crtc->mode)!=0)
-        {
-            fprintf(stderr,  "first drmModeSetCrtc failed\n");
+    while (s_page_flip_pending) {
+        struct pollfd pfd = { .fd = g_device_fd, .events = POLLIN };
+        int ret = poll(&pfd, 1, 1000);
+        if (ret < 0 && errno == EINTR) {
+            continue;
         }
-
-        s_page_flip_pending = 1;
-        s_previous_bo = bo;
-        int ret = drmModePageFlip(g_device_fd, crtc->crtc_id, fb,
-                              DRM_MODE_PAGE_FLIP_EVENT, NULL);
-        if (ret != 0) {
-            // 翻页失败（如队列满），立即释放避免泄漏
-            fprintf(stderr, "PageFlip failed1:%d\n", errno);
-            s_previous_bo = NULL;
-            s_page_flip_pending = 0;
-            gbm_surface_release_buffer(gbm_surface, bo);
+        if (ret <= 0 || !(pfd.revents & POLLIN)) {
+            fprintf(stderr, "DRM flip wait failed: %s (events=0x%x)\n",
+                    ret == 0 ? "timeout" : ret < 0 ? strerror(errno) : "device error",
+                    pfd.revents);
+            return -1;
         }
-        
-        firstFrame = 0;
-        return;
+        if (drmHandleEvent(g_device_fd, &evctx) < 0 && errno != EINTR) {
+            fprintf(stderr, "drmHandleEvent failed: %s\n", strerror(errno));
+            return -1;
+        }
     }
-
-    // ⭐ 关键：如果上一帧还没上屏，不要提交新帧
-    if (s_page_flip_pending) {
-        drmHandleEvent(g_device_fd, &evctx);
-    }
-
-    eglSwapBuffers(display, egl_surface);
-
-    // ---- 获取新渲染的 buffer ----
-    struct gbm_bo *bo = gbm_surface_lock_front_buffer(gbm_surface);
-    if (!bo) {
-        fprintf(stderr, "lock_front_buffer failed\n");
-        return;
-    }
-
-    // ---- 复用 FB (首次为 bo 创建，后续从 user_data 取回) ----
-    uint32_t fb_id = get_or_create_fb(bo);
-
-    s_previous_bo = bo;
-    s_page_flip_pending = 1;
-    // ---- 异步翻页 ----
-    int ret = drmModePageFlip(g_device_fd, crtc->crtc_id, fb_id,
-                              DRM_MODE_PAGE_FLIP_EVENT, NULL);
-    if (ret != 0) {
-        // 翻页失败（如队列满），立即释放避免泄漏
-        fprintf(stderr, "PageFlip failed:%d\n", errno);
-        s_previous_bo = NULL;
-        s_page_flip_pending = 0;
-        gbm_surface_release_buffer(gbm_surface, bo);
-    }
+    return 0;
 }
 
-void clean()
+int display_output_flip(void)
 {
+    if (prepare_output_flip() != 0) {
+        return -1;
+    }
+    if (eglSwapBuffers(display, egl_surface) != EGL_TRUE) {
+        fprintf(stderr, "eglSwapBuffers failed: 0x%x\n", eglGetError());
+        return -1;
+    }
+
+    struct gbm_bo *bo = gbm_surface_lock_front_buffer(gbm_surface);
+    if (bo == NULL) {
+        fprintf(stderr, "gbm_surface_lock_front_buffer failed\n");
+        return -1;
+    }
+    uint32_t fb = get_or_create_fb(bo);
+    if (fb == 0) {
+        gbm_surface_release_buffer(gbm_surface, bo);
+        return -1;
+    }
+
+    if (s_current_bo == NULL) {
+        // Modesetting already displays this buffer. Do not page-flip to the
+        // same FB or return it to GBM while it is the active scanout.
+        if (drmModeSetCrtc(g_device_fd, crtc->crtc_id, fb, 0, 0,
+                           &connector->connector_id, 1, &crtc->mode) != 0) {
+            fprintf(stderr, "drmModeSetCrtc failed: %s\n", strerror(errno));
+            gbm_surface_release_buffer(gbm_surface, bo);
+            return -1;
+        }
+        s_current_bo = bo;
+        return 0;
+    }
+
+    if (drmModePageFlip(g_device_fd, crtc->crtc_id, fb,
+                        DRM_MODE_PAGE_FLIP_EVENT, NULL) != 0) {
+        fprintf(stderr, "drmModePageFlip failed: %s\n", strerror(errno));
+        // Submission failed: only the unsubmitted buffer can be returned.
+        gbm_surface_release_buffer(gbm_surface, bo);
+        return -1;
+    }
+    s_next_bo = bo;
+    s_page_flip_pending = 1;
+    return 0;
+}
+
+void clean(void)
+{
+    // Rust drops renderer objects while EGL is still current, before calling us.
+    prepare_output_flip();
+    // Restore the saved mode before releasing buffers which KMS may still read.
+    // A launcher can have destroyed its old FB already; disable our CRTC then.
+    if (s_current_bo != NULL || s_next_bo != NULL) {
+        if (drmModeSetCrtc(g_device_fd, crtc->crtc_id, crtc->buffer_id,
+                           crtc->x, crtc->y, &connector->connector_id, 1,
+                           crtc->mode_valid ? &crtc->mode : NULL) != 0) {
+            if (drmModeSetCrtc(g_device_fd, crtc->crtc_id, 0, 0, 0,
+                               NULL, 0, NULL) != 0) {
+                fprintf(stderr, "Failed to detach DRM scanout: %s\n", strerror(errno));
+                // Keep the still-visible buffers locked until process teardown.
+                return;
+            }
+        }
+    }
+    if (s_current_bo != NULL) {
+        gbm_surface_release_buffer(gbm_surface, s_current_bo);
+        s_current_bo = NULL;
+    }
+    if (s_next_bo != NULL) {
+        gbm_surface_release_buffer(gbm_surface, s_next_bo);
+        s_next_bo = NULL;
+    }
+    s_page_flip_pending = 0;
+
     eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
     eglDestroyContext(display, egl_context);
     eglDestroySurface(display, egl_surface);
+    eglTerminate(display);
     gbm_surface_destroy(gbm_surface);
-
-	drmModeFreeCrtc(crtc);
-	drmModeFreeEncoder(encoder);
+    drmModeFreeCrtc(crtc);
+    drmModeFreeEncoder(encoder);
     drmModeFreeConnector(connector);
-	drmModeFreeResources(res);
+    drmModeFreeResources(res);
     gbm_device_destroy(gbm_device);
     close(g_device_fd);
 }
-
-// void display_output()
-// {
-//     eglSwapBuffers(display, egl_surface);
-//     //锁定 GBM 表面的前端缓冲区，从而允许应用程序访问和读取当前显示在屏幕上的像素数据。这在需要从屏幕缓冲区中读取内容（例如截图或调试）时非常有用。
-//     struct gbm_bo *bo = gbm_surface_lock_front_buffer(gbm_surface);
-//     if(bo==NULL)
-//     {
-//         fprintf(stderr, "gbm_surface_lock_front_buffer failed\n");
-//     }
-
-//     //在 DRM 驱动程序中注册一个新的帧缓冲区，并将其与指定的 GBM 缓冲区(bo)关联
-//     if(drmModeAddFB(g_device_fd, gbm_bo_get_width(bo),
-//                 gbm_bo_get_height(bo), 24,
-//                 gbm_bo_get_bpp(bo),
-//                 gbm_bo_get_stride(bo),
-//                 gbm_bo_get_handle(bo).u32,
-//                 &my_fb)!=0)
-//     {
-//         fprintf(stderr,  "drmModeAddFB failed\n");
-//     }
-
-//     // show my_fb
-//     if(drmModeSetCrtc(g_device_fd, crtc->crtc_id, my_fb, 0, 0,
-//                 &connector->connector_id, 1, &crtc->mode)!=0)
-//     {
-//         fprintf(stderr,  "drmModeSetCrtc failed\n");
-//     }
-
-//     //删除之前的缓冲区
-//     if(last_fb>0)
-//     {
-//         drmModeRmFB(g_device_fd, last_fb);
-//         last_fb=my_fb;
-//     }
-    
-//     // hold on for a moment
-//     // sleep(2);
-
-//     // restore previous fb
-//     // assert(!drmModeSetCrtc(g_device_fd, crtc->crtc_id, fb->fb_id, 0, 0,
-//     //             &connector->connector_id, 1, &crtc->mode));
-
-//     gbm_surface_release_buffer(gbm_surface, bo);
-
-// }
-
