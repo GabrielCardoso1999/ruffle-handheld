@@ -377,6 +377,9 @@ impl<'gc> DisplayObjectBase<'gc> {
 
     /// Reset all properties that would be adjusted by a movie load.
     fn reset_for_movie_load(&self) {
+        if self.placed_by_avm2_script() {
+            crate::orphan_manager::invalidate_orphan_cleanup();
+        }
         let flags_to_keep = self.flags.get() & DisplayObjectFlags::LOCK_ROOT;
         self.flags.set(flags_to_keep | DisplayObjectFlags::VISIBLE);
     }
@@ -664,6 +667,9 @@ impl<'gc> DisplayObjectBase<'gc> {
     /// You should almost always use `DisplayObject.set_parent` instead, which
     /// properly handles 'orphan' movie clips
     fn set_parent_ignoring_orphan_list(this: &Write<Self>, parent: Option<DisplayObject<'gc>>) {
+        if this.parent.get().is_none() != parent.is_none() {
+            crate::orphan_manager::invalidate_orphan_cleanup();
+        }
         unlock!(this, Self, parent).set(parent)
     }
 
@@ -795,6 +801,9 @@ impl<'gc> DisplayObjectBase<'gc> {
     }
 
     fn set_placed_by_avm2_script(&self, value: bool) {
+        if self.placed_by_avm2_script() != value {
+            crate::orphan_manager::invalidate_orphan_cleanup();
+        }
         self.set_flag(DisplayObjectFlags::PLACED_BY_AVM2_SCRIPT, value);
     }
 
@@ -2435,10 +2444,19 @@ pub trait TDisplayObject<'gc>:
     fn invalidate_timeline_work(self) {
         let mut node: Option<DisplayObject<'gc>> = Some(self.into());
         while let Some(current) = node {
-            if let Some(clip) = current.as_movie_clip() {
-                clip.clear_timeline_work_caches();
-            }
+            let (construct_was_quiet, scripts_were_quiet) = current
+                .as_movie_clip()
+                .map(|clip| clip.clear_timeline_work_caches())
+                .unwrap_or((true, true));
             node = current.parent();
+            if node.is_none() && !matches!(current, DisplayObject::Stage(_)) {
+                // Staged mutations cannot wake a different orphan root. Detached
+                // trees must also invalidate the manager's filtered work lists.
+                crate::orphan_manager::invalidate_orphan_work(
+                    construct_was_quiet,
+                    scripts_were_quiet,
+                );
+            }
         }
     }
 

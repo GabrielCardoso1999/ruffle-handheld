@@ -223,6 +223,10 @@ pub struct UpdateContext<'gc> {
 
     pub orphan_manager: &'gc mut OrphanManager<'gc>,
 
+    /// Valid only within this mutation context, where GC cannot run. A fresh
+    /// context must inspect weak entries again even if no display state changed.
+    pub(crate) orphan_cleanup_revision: Option<u64>,
+
     /// Dynamic root for allowing handles to GC objects to exist outside of the GC.
     pub dynamic_root: gc_arena::DynamicRootSet<'gc>,
 

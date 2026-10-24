@@ -2359,6 +2359,7 @@ impl Player {
             ) = gc_root.update_context_params();
 
             let mut update_context = UpdateContext {
+                orphan_cleanup_revision: None,
                 player_version: this.player_version,
                 player_mode: this.player_mode,
                 root_swf: &mut this.swf,
@@ -2480,6 +2481,9 @@ impl Player {
             let scan_gc_debt = context.orphan_manager.take_scan_gc_debt();
             if scan_gc_debt != 0 {
                 context.gc().metrics().add_debt(scan_gc_debt);
+                if let Some(profile) = &context.avm2.profiler {
+                    profile.borrow_mut().record_orphan_gc_credit(scan_gc_debt);
+                }
             }
 
             rval
@@ -2499,6 +2503,13 @@ impl Player {
             (started, actions_finished, mouse_finished)
         {
             let finished = Instant::now();
+            self.enter_arena(|_, root, _| {
+                if let Some(profile) = &root.avm2.profiler {
+                    profile
+                        .borrow_mut()
+                        .record_gc_update(finished.duration_since(mouse_finished));
+                }
+            });
             if finished.duration_since(started).as_secs_f64() >= 0.050 {
                 eprintln!(
                     "UPDATEPROFILE actions_ms={:.3} mouse_ms={:.3} gc_ms={:.3}",
@@ -3606,3 +3617,31 @@ mod script_timeout_tests {
 #[cfg(all(test, target_pointer_width = "64"))]
 #[path = "avm2/slot_storage_gc_tests.rs"]
 mod typed_slot_gc_tests;
+
+#[cfg(test)]
+mod orphan_cleanup_gc_tests {
+    use super::*;
+    use crate::display_object::MovieClip;
+
+    #[test]
+    fn cleanup_cache_expires_before_collection_results_can_be_observed() {
+        let player = PlayerBuilder::new().build();
+        let mut player = player.lock().unwrap();
+        player.mutate_with_update_context(|context| {
+            assert!(context.orphan_cleanup_revision.is_none());
+            let garbage = MovieClip::new(context.root_swf.clone(), context.gc());
+            garbage.set_placed_by_avm2_script(true);
+            context.orphan_manager.add_orphan_obj(garbage.into());
+            assert_eq!(OrphanManager::cleanup(context), 1);
+            assert!(context.orphan_cleanup_revision.is_some());
+        });
+        player.gc_arena.borrow_mut().finish_cycle();
+        player.mutate_with_update_context(|context| {
+            assert!(context.orphan_cleanup_revision.is_none());
+            // The weak entry must be inspected and removed even though no
+            // parent, placement flag or list insertion changed during GC.
+            assert_eq!(OrphanManager::cleanup(context), 1);
+            assert_eq!(context.orphan_manager.cleanup_dead_orphans(context.gc()), 0);
+        });
+    }
+}

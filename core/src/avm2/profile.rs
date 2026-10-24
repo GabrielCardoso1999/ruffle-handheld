@@ -90,6 +90,17 @@ pub(crate) struct Profiler {
     orphan_scans: u64,
     orphan_entries: u64,
     orphan_peak: usize,
+    orphan_cleanup_calls: u64,
+    orphan_cleanup_skips: u64,
+    orphan_cleanup_entries: u64,
+    orphan_work_hits: u64,
+    orphan_work_rebuilds: u64,
+    orphan_work_tests: u64,
+    orphan_work_fallbacks: u64,
+    gc_updates: u64,
+    gc_elapsed: Duration,
+    gc_max: Duration,
+    orphan_gc_credit: usize,
 }
 
 pub(crate) struct Span(Rc<RefCell<Profiler>>);
@@ -141,6 +152,17 @@ impl Profiler {
             orphan_scans: 0,
             orphan_entries: 0,
             orphan_peak: 0,
+            orphan_cleanup_calls: 0,
+            orphan_cleanup_skips: 0,
+            orphan_cleanup_entries: 0,
+            orphan_work_hits: 0,
+            orphan_work_rebuilds: 0,
+            orphan_work_tests: 0,
+            orphan_work_fallbacks: 0,
+            gc_updates: 0,
+            gc_elapsed: Duration::ZERO,
+            gc_max: Duration::ZERO,
+            orphan_gc_credit: 0,
         }
     }
 
@@ -334,6 +356,33 @@ impl Profiler {
         self.orphan_entries = 0;
         self.orphan_peak = 0;
         eprintln!(
+            "AVM2ORPHANWORK cache_hits={} rebuilds={} fused_rebuild_entries={} fallback_entries={}",
+            self.orphan_work_hits, self.orphan_work_rebuilds,
+            self.orphan_work_tests, self.orphan_work_fallbacks,
+        );
+        eprintln!(
+            "AVM2ORPHANCLEANUP calls={} skips={} entries_visited={}",
+            self.orphan_cleanup_calls, self.orphan_cleanup_skips, self.orphan_cleanup_entries,
+        );
+        self.orphan_cleanup_calls = 0;
+        self.orphan_cleanup_skips = 0;
+        self.orphan_cleanup_entries = 0;
+        self.orphan_work_hits = 0;
+        self.orphan_work_rebuilds = 0;
+        self.orphan_work_tests = 0;
+        self.orphan_work_fallbacks = 0;
+        eprintln!(
+            "AVM2GC timed_updates={} total_ms={:.3} max_ms={:.3} orphan_credit_KiB={:.3}",
+            self.gc_updates,
+            self.gc_elapsed.as_secs_f64() * 1000.0,
+            self.gc_max.as_secs_f64() * 1000.0,
+            self.orphan_gc_credit as f64 / 1024.0,
+        );
+        self.gc_updates = 0;
+        self.gc_elapsed = Duration::ZERO;
+        self.gc_max = Duration::ZERO;
+        self.orphan_gc_credit = 0;
+        eprintln!(
             "AVM2BOUND objects_total={} dense_min_slots={} entries_total={} allocated_MiB={:.3} dense_min_MiB={:.3}",
             self.bound_objects,
             self.bound_slots,
@@ -396,10 +445,36 @@ impl Profiler {
         self.stale_script_skips += 1;
     }
 
-    pub(crate) fn record_orphan_scan(&mut self, entries: usize) {
+    pub(crate) fn record_orphan_cleanup(&mut self, skipped: bool, entries: usize) {
+        self.orphan_cleanup_calls += 1;
+        self.orphan_cleanup_skips += u64::from(skipped);
+        self.orphan_cleanup_entries += entries as u64;
+    }
+
+    pub(crate) fn record_orphan_scan(&mut self, pool_size: usize, entries: usize) {
         self.orphan_scans += 1;
         self.orphan_entries += entries as u64;
-        self.orphan_peak = self.orphan_peak.max(entries);
+        self.orphan_peak = self.orphan_peak.max(pool_size);
+    }
+
+    pub(crate) fn record_orphan_work_cache(&mut self, hit: bool, tested: usize) {
+        self.orphan_work_hits += u64::from(hit);
+        self.orphan_work_rebuilds += u64::from(!hit);
+        self.orphan_work_tests += tested as u64;
+    }
+
+    pub(crate) fn record_orphan_work_fallback(&mut self, entries: usize) {
+        self.orphan_work_fallbacks += entries as u64;
+    }
+
+    pub(crate) fn record_gc_update(&mut self, elapsed: Duration) {
+        self.gc_updates += 1;
+        self.gc_elapsed += elapsed;
+        self.gc_max = self.gc_max.max(elapsed);
+    }
+
+    pub(crate) fn record_orphan_gc_credit(&mut self, bytes: usize) {
+        self.orphan_gc_credit = self.orphan_gc_credit.saturating_add(bytes);
     }
 
     pub(crate) fn record_script_visit(&mut self, pending: bool, goto: bool) {

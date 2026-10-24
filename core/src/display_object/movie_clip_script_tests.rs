@@ -424,3 +424,31 @@ fn quiet_construct_branch_wakes_for_implicit_loop_transition() {
             });
     }
 }
+
+#[test]
+fn cached_orphan_member_wakes_after_work_registered_on_stage_and_detached_again() {
+    use crate::orphan_manager::OrphanManager;
+    for enabled in [false, true] {
+        player()
+            .lock()
+            .unwrap()
+            .mutate_with_update_context(|context| {
+                context.avm2.timeline_script_cache_enabled = enabled;
+                context.avm2.timeline_construct_cache_enabled = enabled;
+                let orphan = clip(context);
+                OrphanManager::run_frame_scripts(context);
+                let mut stage = context.stage;
+                stage.replace_at_depth(context, orphan.into(), 1);
+                let callable = script(context, 7, false);
+                orphan.register_frame_script(1, Some(callable), context);
+                // Work changed under Stage, while the manager may still have a
+                // negative candidate list containing this member's old state.
+                stage.remove_child(context, orphan.into());
+                OrphanManager::run_frame_scripts(context);
+                assert_eq!(marker(context, orphan), 7);
+                set(context, orphan, "marker", 0.into());
+                OrphanManager::run_frame_scripts(context);
+                assert_eq!(marker(context, orphan), 0);
+            });
+    }
+}

@@ -839,9 +839,13 @@ impl<'gc> MovieClip<'gc> {
         self.0.has_pending_script.get()
     }
 
-    pub(crate) fn clear_timeline_work_caches(self) {
-        self.0.frame_script_work.set(None);
-        self.0.construct_frame_quiet.set(false);
+    pub(crate) fn clear_timeline_work_caches(self) -> (bool, bool) {
+        // Only a previously quiet root can have been omitted from an orphan
+        // candidate list. Active roots remain candidates even after their work
+        // is consumed, so mutations there need no whole-list rebuild.
+        let scripts_were_quiet = self.0.frame_script_work.replace(None) == Some(false);
+        let construct_was_quiet = self.0.construct_frame_quiet.replace(false);
+        (construct_was_quiet, scripts_were_quiet)
     }
 
     pub(crate) fn may_have_construct_frame_work(self) -> bool {
@@ -3861,18 +3865,7 @@ impl<'gc, 'a> MovieClipShared<'gc> {
         context: &mut UpdateContext<'gc>,
         reader: &mut SwfStream<'a>,
     ) -> Result<(), Error> {
-        let font = reader.read_define_font_2(2)?;
-        let font_id = font.id;
-        let font_object = Font::from_swf_tag(
-            context.gc(),
-            context.renderer,
-            font,
-            reader.encoding(),
-            FontType::Embedded,
-        );
-        self.library_mut(context)
-            .register_character(font_id, Character::Font(font_object));
-        Ok(())
+        self.define_font_2_or_3(context, reader, 2)
     }
 
     #[inline]
@@ -3881,15 +3874,49 @@ impl<'gc, 'a> MovieClipShared<'gc> {
         context: &mut UpdateContext<'gc>,
         reader: &mut SwfStream<'a>,
     ) -> Result<(), Error> {
-        let font = reader.read_define_font_2(3)?;
-        let font_id = font.id;
-        let font_object = Font::from_swf_tag(
-            context.gc(),
-            context.renderer,
-            font,
-            reader.encoding(),
-            FontType::Embedded,
-        );
+        self.define_font_2_or_3(context, reader, 3)
+    }
+
+    fn define_font_2_or_3(
+        &self,
+        context: &mut UpdateContext<'gc>,
+        reader: &mut SwfStream<'a>,
+        version: u8,
+    ) -> Result<(), Error> {
+        let checkpoint = reader.get_ref();
+        let encoding = reader.encoding();
+        let (font_id, font_object) = match reader.read_define_font_2_encoded(version) {
+            Ok(font) => {
+                let id = font.font.id;
+                (
+                    id,
+                    Font::from_encoded_swf_tag(
+                        context.gc(),
+                        context.renderer,
+                        font,
+                        self.movie(),
+                        encoding,
+                        FontType::Embedded,
+                    ),
+                )
+            }
+            Err(_) => {
+                // Preserve the existing compatibility path for irregular offset
+                // tables; only use borrowed outlines when their ranges are valid.
+                *reader.get_mut() = checkpoint;
+                let font = reader.read_define_font_2(version)?;
+                (
+                    font.id,
+                    Font::from_swf_tag(
+                        context.gc(),
+                        context.renderer,
+                        font,
+                        encoding,
+                        FontType::Embedded,
+                    ),
+                )
+            }
+        };
         self.library_mut(context)
             .register_character(font_id, Character::Font(font_object));
         Ok(())
