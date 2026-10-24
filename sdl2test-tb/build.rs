@@ -1,5 +1,7 @@
 use std::env;
 fn main() {
+    println!("cargo:rerun-if-changed=c_src/egl_tb.c");
+    println!("cargo:rerun-if-changed=../c_inc");
 
     let target = env::var("TARGET").unwrap();
     if target.contains("aarch64-unknown-linux-gnu") {
@@ -10,6 +12,5 @@ fn main() {
             .flag("-fPIC")
             .compile("egl_gl_helper");
         println!("cargo:rustc-link-lib=EGL");
-        println!("cargo:rustc-link-lib=GLESv2");
     }
 }

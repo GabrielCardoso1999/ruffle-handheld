@@ -10,7 +10,6 @@ use std::{
 	time::Duration,
     thread::sleep,
     os::raw,
-    ffi,
 };
 
 use core::{ptr};
@@ -27,6 +26,7 @@ mod keycodes;
 mod trace;
 mod custom_event;
 mod gl_backend;
+mod gl_loader;
 mod memory;
 mod ui_backend;
 use custom_event::RuffleEvent;
@@ -59,10 +59,8 @@ use ruffle_core::font::DefaultFont;
 extern "C" {
     fn make_current_tb();
     fn display_output_tb();
+    fn eglGetProcAddress(name: *const raw::c_char) -> Option<unsafe extern "system" fn()>;
 }
-
-type GetGlFun =
-    unsafe extern "system" fn(func_name: *const raw::c_char) -> *const raw::c_void;
 
 #[derive(Copy, Clone, Eq, PartialEq)]
 struct PlayerId(i64);
@@ -144,16 +142,6 @@ fn read_file_to_vec<P: AsRef<Path>>(path: P) -> Result<Vec<u8>, Error> {
     let mut contents = Vec::new();  
     file.read_to_end(&mut contents)?;  
     Ok(contents)  
-}
-
-unsafe fn find_library(paths: &[&str]) -> Option<libloading::Library> {
-    for path in paths {
-        match unsafe { libloading::Library::new(path) } {
-            Ok(lib) => return Some(lib),
-            _ => continue,
-        };
-    }
-    None
 }
 
 #[derive(Parser, Debug)]
@@ -262,18 +250,14 @@ async fn main() -> Result<(), String> {
     };
 
     unsafe {make_current_tb();}
-    //let egl = unsafe { khronos_egl::DynamicInstance::<khronos_egl::EGL1_4>::load_required().expect("load EGL1.4 err") };
-    
+    // Declare before all GL resources so their Drop implementations can still
+    // call the driver before its library handle is released.
+    let gl_functions = unsafe { gl_loader::GlFunctionLoader::new()? };
     let mut gl = unsafe {
         glow::Context::from_loader_function(|name| {
-            // 将 &str 转换为 CString
-            let c_string = ffi::CString::new(name).unwrap();
-            // 获取原始指针 *const c_char
-            let c_char_ptr = c_string.as_ptr();
-            //log::info!("gl function: {:?}", c_char_ptr);
-            let library = find_library(&["libgetGlFunc.so"]).unwrap();
-            let get_gl_func: libloading::Symbol<GetGlFun> = library.get(b"getGLFunc").unwrap();
-            get_gl_func(c_char_ptr)
+            gl_functions.get_proc_address(name, |name| {
+                eglGetProcAddress(name.as_ptr()).map_or(ptr::null(), |function| function as *const _)
+            })
         })
     };
 
