@@ -2311,6 +2311,11 @@ pub trait TDisplayObject<'gc>:
     fn may_have_construct_frame_work(self) -> bool {
         match self.into() {
             DisplayObject::MovieClip(clip) => clip.may_have_construct_frame_work(),
+            DisplayObject::LoaderDisplay(loader) => loader
+                .iter_render_list()
+                .any(|child| child.may_have_construct_frame_work()),
+            // Bitmap has no timeline construction callback or children.
+            DisplayObject::Bitmap(_) => false,
             DisplayObject::Graphic(_)
             | DisplayObject::MorphShape(_)
             | DisplayObject::Text(_)
@@ -2329,7 +2334,7 @@ pub trait TDisplayObject<'gc>:
             | DisplayObject::Text(_) | DisplayObject::EditText(_) | DisplayObject::Video(_));
         let allocated = if leaf || context.avm2.profiler.is_some() { self.object2().is_some() } else { false };
         let skip_tree = context.avm2.timeline_construct_cache_enabled
-            && matches!(object, DisplayObject::MovieClip(_))
+            && matches!(object, DisplayObject::MovieClip(_) | DisplayObject::LoaderDisplay(_) | DisplayObject::Bitmap(_))
             && !self.may_have_construct_frame_work();
         let skip = (leaf && allocated) || skip_tree;
         if let Some(profile) = &context.avm2.profiler {
@@ -2438,8 +2443,8 @@ pub trait TDisplayObject<'gc>:
     }
 
     /// Invalidate script and construction summaries when children or local work change.
-    /// Button/loader branches are always conservative,
-    /// so their nonstandard child/parent relationships cannot hide work.
+    /// Buttons stay conservative. Loaders derive their summaries from children
+    /// and always invalidate orphan work lists when a descendant changes.
     #[no_dynamic]
     fn invalidate_timeline_work(self) {
         let mut node: Option<DisplayObject<'gc>> = Some(self.into());
@@ -2470,6 +2475,9 @@ pub trait TDisplayObject<'gc>:
             | DisplayObject::Video(_)
             | DisplayObject::Bitmap(_) => false,
             DisplayObject::MovieClip(clip) => clip.may_have_frame_script_work(),
+            DisplayObject::LoaderDisplay(loader) => loader
+                .iter_render_list()
+                .any(|child| child.may_have_frame_script_work()),
             // In particular, SimpleButton has state-order side effects even
             // when its states don't contain scripts.
             _ => true,

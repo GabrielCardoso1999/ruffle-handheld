@@ -409,10 +409,21 @@ fn visit_work<'gc, P: OrphanPhase<'gc>>(
             visit_phase(Some(clip), phase, context);
         }
         active
+    } else if let DisplayObjectWeak::LoaderDisplay(weak) = object {
+        let Some(loader) = weak.upgrade(context.gc()) else {
+            return false;
+        };
+        let active = match kind {
+            WorkKind::Construct => loader.may_have_construct_frame_work(),
+            WorkKind::Scripts => loader.may_have_frame_script_work(),
+        };
+        if active {
+            visit_phase(Some(loader), phase, context);
+        }
+        active
     } else {
-        // Preserve nonstandard lifecycle behavior of special containers.
-        visit_weak(object, phase, context);
-        true
+        // Bitmap has no construction or frame-script work.
+        false
     }
 }
 
@@ -477,6 +488,50 @@ mod tests {
     use crate::display_object::MovieClip;
     use crate::tag_utils::SwfMovie;
     use std::sync::Arc;
+
+    #[test]
+    fn loader_work_cache_wakes_for_added_children_and_pending_scripts() {
+        use crate::avm2::Activation;
+        use crate::display_object::{LoaderDisplay, TDisplayObjectContainer};
+        use crate::player::PlayerBuilder;
+
+        struct Visit(Vec<usize>);
+        impl<'gc> OrphanPhase<'gc> for Visit {
+            fn work_kind() -> Option<WorkKind> { Some(WorkKind::Scripts) }
+            fn run<T: TDisplayObject<'gc>>(&mut self, object: T, _: &mut UpdateContext<'gc>) {
+                self.0.push(object.as_ptr() as usize);
+            }
+        }
+        PlayerBuilder::new().build().lock().unwrap()
+            .mutate_with_update_context(|context| {
+                *context.orphan_manager = OrphanManager::default();
+                let movie = context.root_swf.clone();
+                let loader = LoaderDisplay::empty(&mut Activation::from_nothing(context), movie.clone());
+                assert!(!loader.may_have_construct_frame_work());
+                assert!(!loader.may_have_frame_script_work());
+                let mut visits = Visit(Vec::new());
+                OrphanManager::each_phase(context, &mut visits);
+                assert!(visits.0.is_empty());
+
+                let child = MovieClip::new(movie, context.gc());
+                child.set_has_pending_script(true);
+                loader.replace_at_depth(context, child.into(), 1);
+                assert!(loader.may_have_construct_frame_work());
+                assert!(loader.may_have_frame_script_work());
+                OrphanManager::each_phase(context, &mut visits);
+                assert_eq!(visits.0, [loader.as_ptr() as usize]);
+
+                child.set_has_pending_script(false);
+                // Rebuild a quiet list, then wake its previously omitted loader.
+                context.orphan_manager.clear_work_lists();
+                visits.0.clear();
+                OrphanManager::each_phase(context, &mut visits);
+                assert!(visits.0.is_empty());
+                child.set_has_pending_script(true);
+                OrphanManager::each_phase(context, &mut visits);
+                assert_eq!(visits.0, [loader.as_ptr() as usize]);
+            });
+    }
 
     #[test]
     fn cached_cleanup_observes_additions_parent_changes_and_placement_flags() {

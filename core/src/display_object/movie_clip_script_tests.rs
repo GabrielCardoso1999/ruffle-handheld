@@ -216,7 +216,7 @@ fn nested_goto_runs_dynamically_replaced_script_cleanup_with_and_without_cache()
 }
 
 #[test]
-fn stale_local_script_preserves_queued_goto_and_loader_remains_conservative() {
+fn stale_local_script_preserves_queued_goto_and_empty_loader_is_quiet() {
     player()
         .lock()
         .unwrap()
@@ -237,8 +237,8 @@ fn stale_local_script_preserves_queued_goto_and_loader_remains_conservative() {
             let movie = context.root_swf.clone();
             let mut activation = Avm2Activation::from_nothing(context);
             let loader = LoaderDisplay::empty(&mut activation, movie);
-            assert!(loader.may_have_frame_script_work());
-            assert!(loader.may_have_construct_frame_work());
+            assert!(!loader.may_have_frame_script_work());
+            assert!(!loader.may_have_construct_frame_work());
             let button =
                 crate::display_object::avm2_button::Avm2Button::empty_button(activation.context);
             assert!(button.may_have_frame_script_work());

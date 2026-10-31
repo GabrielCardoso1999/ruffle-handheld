@@ -748,11 +748,6 @@ async fn main() -> Result<(), String> {
         if needs_redraw {
             if let Some(player) = playerbox.as_ref() {
                 if let Ok(mut player) = player.player.lock() {
-
-                    if unsafe { prepare_output_flip() } != 0 {
-                        return Err("Failed waiting for DRM page flip".into());
-                    }
-
                     if use_mouse
                     {
                         //println!("render_mouse mouse_x: {}, mouse_y:{}", mouse_x, mouse_y);
