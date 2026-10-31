@@ -112,6 +112,16 @@ Start=I
 Select=K
 ```
 
+Trimui（`sdl2test-tb`）和 Miyoo Flip（`sdl2test-flip`）支持额外的鼠标左键映射：
+
+```ini
+LeftMouse=X
+```
+
+未设置时默认使用 X，按钮名称沿用配置中的掌机标识（内部仍处理 A/B、X/Y 交换）。鼠标模式下，十字方向键移动光标，配置的按钮发送鼠标左键，其余按钮继续发送键盘映射；非鼠标模式下，所有按钮按原键盘映射工作。`LeftMouse` 也可以设置为 `A`、`B`、`X`、`L`、`R`、`L2` 等支持的按钮名。
+
+Trimui 和 Miyoo Flip 在连接手柄时校准摇杆中心，启动程序时请松开两个摇杆。左右摇杆均可在鼠标模式下移动光标，保留死区和速度平滑；双摇杆同时操作时合并方向并限制最大速度，反向输入互相抵消。
+
 ### 支持的按钮名
 
 - `A`, `B`, `X`, `Y`
@@ -264,6 +274,16 @@ R3=L
 Start=I
 Select=K
 ```
+
+Trimui (`sdl2test-tb`) and Miyoo Flip (`sdl2test-flip`) also support a left mouse button mapping:
+
+```ini
+LeftMouse=X
+```
+
+X is the default when omitted. Names follow the existing handheld button labels, including the internal A/B and X/Y swap. In mouse mode, the D-pad moves the cursor, the configured button clicks, and other buttons retain their keyboard mappings. Outside mouse mode, all buttons use their keyboard mappings. Any supported button name, including L2/R2, can be used for `LeftMouse`.
+
+Trimui and Miyoo Flip calibrate stick centers when the controller connects; release both sticks while starting the player. Both sticks move the cursor in mouse mode, with dead zones and smooth acceleration. Their directions are combined with a capped maximum speed; opposite inputs cancel.
 
 ### Supported Button Names
 

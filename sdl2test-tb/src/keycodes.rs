@@ -258,12 +258,14 @@ use std::path::Path;
 
 pub struct KeyMap {
     mappings: HashMap<Button, Keycode>,
+    left_mouse: Button,
 }
 
 impl KeyMap {
     pub fn empty() -> Self {
         Self {
             mappings: HashMap::new(),
+            left_mouse: Button::Y,
         }
     }
 
@@ -274,9 +276,24 @@ impl KeyMap {
         sdl2_gamebtn_2_desc(button, dpad2wasd)
     }
 
+    pub fn is_mouse_button(&self, button: Button, use_mouse: bool) -> bool {
+        use_mouse && self.left_mouse == button
+    }
+
+    pub fn is_mouse_direction(button: Button, use_mouse: bool) -> bool {
+        use_mouse && matches!(button, Button::DPadUp | Button::DPadDown | Button::DPadLeft | Button::DPadRight)
+    }
+
     pub fn load<P: AsRef<Path>>(path: P) -> Option<Self> {
         let content = fs::read_to_string(path.as_ref()).ok()?;
+        Self::parse(&content)
+    }
+
+    fn parse(content: &str) -> Option<Self> {
         let mut mappings = HashMap::new();
+        // Match the same printed X label as parse_button("X").
+        let mut left_mouse = Button::Y;
+        let mut has_mouse_mapping = false;
 
         for line in content.lines() {
             let line = line.trim();
@@ -286,6 +303,15 @@ impl KeyMap {
             if let Some((btn_str, key_str)) = line.split_once('=') {
                 let btn_str = btn_str.trim();
                 let key_str = key_str.trim();
+                if btn_str == "LeftMouse" {
+                    if let Some(button) = parse_button(key_str) {
+                        left_mouse = button;
+                        has_mouse_mapping = true;
+                    } else {
+                        log::warn!("Unknown mouse button name in keymap: {}", key_str);
+                    }
+                    continue;
+                }
                 if let Some(button) = parse_button(btn_str) {
                     if let Some(keycode) = parse_keycode(key_str) {
                         mappings.insert(button, keycode);
@@ -298,10 +324,10 @@ impl KeyMap {
             }
         }
 
-        if mappings.is_empty() {
+        if mappings.is_empty() && !has_mouse_mapping {
             return None;
         }
-        Some(Self { mappings })
+        Some(Self { mappings, left_mouse })
     }
 }
 
@@ -462,6 +488,7 @@ pub struct VirtualMouse {
     pub stick_max_speed_x: f32,       // 摇杆 X 轴最大速度（像素/秒）
     pub stick_max_speed_y: f32,       // 摇杆 Y 轴最大速度（像素/秒）
 
+    stick_centers: [i16; 4],
     left_stick_x : i16,
     left_stick_y : i16,
     right_stick_x : i16,
@@ -489,6 +516,7 @@ impl VirtualMouse {
             stick_responsiveness: 15.0,  // 越大越跟手，越小越柔和
             stick_max_speed_x: 840.0,   // 最大横向像素/秒
             stick_max_speed_y: 840.0,
+            stick_centers: [0; 4],
             left_stick_x :0,
             left_stick_y :0,
             right_stick_x :0,
@@ -563,19 +591,37 @@ impl VirtualMouse {
         }
     }
 
-    fn normalize_axis(value: i16) -> f32 {
-        if value >= 0 {
-            value as f32 / i16::MAX as f32
-        } else {
-            value as f32 / -(i16::MIN as f32)
-        }
+    /// Calibrate with both sticks released when the controller is connected.
+    pub fn calibrate_sticks(&mut self, centers: [i16; 4]) {
+        self.stick_centers = centers;
+        [self.left_stick_x, self.left_stick_y, self.right_stick_x, self.right_stick_y] = centers;
+        self.stick_vx = 0.0;
+        self.stick_vy = 0.0;
     }
 
-    // 将左摇杆转换为经过径向死区和曲线处理的单位向量。
-    // 对角线输入会被限制在单位圆内，避免对角线移动比单轴更快。
-    pub fn left_stick_normalized(&self) -> (f32, f32) {
-        let fx = Self::normalize_axis(self.left_stick_x);
-        let fy = Self::normalize_axis(self.left_stick_y);
+    fn normalize_axis(value: i16, center: i16) -> f32 {
+        let delta = value as f32 - center as f32;
+        let range = if delta >= 0.0 {
+            i16::MAX as f32 - center as f32
+        } else {
+            center as f32 - i16::MIN as f32
+        };
+        if range == 0.0 { 0.0 } else { (delta / range).clamp(-1.0, 1.0) }
+    }
+
+    // 两个摇杆分别应用死区和曲线，合并后限制速度，避免同向操作加倍。
+    fn sticks_normalized(&self) -> (f32, f32) {
+        let left = self.normalize_stick(self.left_stick_x, self.left_stick_y, 0);
+        let right = self.normalize_stick(self.right_stick_x, self.right_stick_y, 2);
+        let x = left.0 + right.0;
+        let y = left.1 + right.1;
+        let scale = x.hypot(y).max(1.0);
+        (x / scale, y / scale)
+    }
+
+    fn normalize_stick(&self, x: i16, y: i16, offset: usize) -> (f32, f32) {
+        let fx = Self::normalize_axis(x, self.stick_centers[offset]);
+        let fy = Self::normalize_axis(y, self.stick_centers[offset + 1]);
         let magnitude = fx.hypot(fy);
 
         if magnitude <= DEAD_ZONE {
@@ -657,7 +703,7 @@ impl VirtualMouse {
         if self.vy.abs() < STOP_SPEED { self.vy = 0.0; }
 
         // 5. 摇杆速度使用与帧率无关的指数平滑，松开时也会平滑减速。
-        let (stick_x, stick_y) = self.left_stick_normalized();
+        let (stick_x, stick_y) = self.sticks_normalized();
         let target_stick_vx = stick_x * self.stick_max_speed_x;
         let target_stick_vy = stick_y * self.stick_max_speed_y;
         let response_x = if target_stick_vx == 0.0 {
@@ -692,5 +738,88 @@ impl VirtualMouse {
         self.y = self.y.clamp(15.0, screen_h - 15.0);
 
         (self.x, self.y)
+    }
+}
+
+#[cfg(test)]
+mod mouse_mapping_tests {
+    use super::*;
+
+    #[test]
+    fn defaults_and_old_configs_keep_x_as_mouse_only_in_mouse_mode() {
+        for map in [KeyMap::empty(), KeyMap::parse("A=K").unwrap(), KeyMap::parse("LeftMouse=X").unwrap()] {
+            let x = parse_button("X").unwrap();
+            assert!(map.is_mouse_button(x, true));
+            assert!(!map.is_mouse_button(x, false));
+            assert!(!map.is_mouse_button(parse_button("B").unwrap(), true));
+            assert!(KeyMap::is_mouse_direction(Button::DPadUp, true));
+            assert!(!KeyMap::is_mouse_direction(Button::DPadUp, false));
+        }
+    }
+
+    #[test]
+    fn mouse_mapping_can_coexist_with_normal_mapping_and_trigger() {
+        let map = KeyMap::parse("LeftMouse=L2\nY=J\nB=Space").unwrap();
+        assert!(map.is_mouse_button(Button::Paddle1, true));
+        assert!(!map.is_mouse_button(parse_button("Y").unwrap(), true));
+        assert_eq!(map.button_to_keycode(parse_button("Y").unwrap(), false), Keycode::J);
+        assert_eq!(map.button_to_keycode(parse_button("B").unwrap(), false), Keycode::Space);
+        assert!(KeyMap::parse("LeftMouse=Y").is_some());
+        assert!(KeyMap::parse("LeftMouse=Invalid").is_none());
+    }
+}
+
+#[cfg(test)]
+mod dual_stick_tests {
+    use super::*;
+
+    #[test]
+    fn either_stick_moves_and_recenters_independently() {
+        for (x_axis, y_axis) in [(Axis::LeftX, Axis::LeftY), (Axis::RightX, Axis::RightY)] {
+            let mut mouse = VirtualMouse::new(100.0, 100.0);
+            mouse.handle_axis(x_axis, i16::MAX);
+            assert_eq!(mouse.sticks_normalized(), (1.0, 0.0));
+            mouse.handle_axis(x_axis, 0);
+            mouse.handle_axis(y_axis, i16::MIN);
+            assert_eq!(mouse.sticks_normalized(), (0.0, -1.0));
+            mouse.handle_axis(y_axis, 1000);
+            assert_eq!(mouse.sticks_normalized(), (0.0, 0.0));
+        }
+    }
+
+    #[test]
+    fn combined_sticks_are_bounded_and_do_not_overwrite_each_other() {
+        let mut mouse = VirtualMouse::new(100.0, 100.0);
+        mouse.handle_axis(Axis::LeftX, i16::MAX);
+        mouse.handle_axis(Axis::RightX, i16::MAX);
+        assert_eq!(mouse.sticks_normalized(), (1.0, 0.0));
+        mouse.handle_axis(Axis::RightX, i16::MIN);
+        assert_eq!(mouse.sticks_normalized(), (0.0, 0.0));
+        mouse.handle_axis(Axis::RightX, 0);
+        assert_eq!(mouse.sticks_normalized(), (1.0, 0.0));
+        mouse.handle_axis(Axis::RightY, i16::MAX);
+        let (x, y) = mouse.sticks_normalized();
+        assert!(x > 0.0 && y > 0.0);
+        assert!((x.hypot(y) - 1.0).abs() < 0.00001);
+    }
+}
+
+#[cfg(test)]
+mod stick_calibration_tests {
+    use super::*;
+    #[test]
+    fn offset_center_stops_drift_and_preserves_full_range() {
+        let mut mouse = VirtualMouse::new(100.0, 100.0);
+        mouse.calibrate_sticks([0, 0, -8736, -12376]);
+        assert_eq!(mouse.sticks_normalized(), (0.0, 0.0));
+        mouse.handle_axis(Axis::RightX, i16::MAX);
+        assert_eq!(mouse.sticks_normalized(), (1.0, 0.0));
+        mouse.handle_axis(Axis::RightX, i16::MIN);
+        assert_eq!(mouse.sticks_normalized(), (-1.0, 0.0));
+        mouse.handle_axis(Axis::RightX, -8700);
+        mouse.handle_axis(Axis::RightY, -12300);
+        assert_eq!(mouse.sticks_normalized(), (0.0, 0.0));
+        mouse.handle_axis(Axis::LeftY, i16::MAX);
+        assert_eq!(mouse.sticks_normalized(), (0.0, 1.0));
     }
 }

@@ -391,6 +391,8 @@ async fn main() -> Result<(), String> {
     let mut mouse_x =100.0;
     let mut mouse_y =100.0;
     let mut v_mouse = keycodes::VirtualMouse::new((width/2) as f32, (height/2) as f32);
+    // Remember the dispatched action so mode changes cannot mismatch button-up.
+    let mut held_buttons = std::collections::HashMap::new();
     let mut left_trigger_active = false;
     let mut right_trigger_active =false;
     //let cr = cursor_renderer.unwrap();
@@ -401,12 +403,42 @@ async fn main() -> Result<(), String> {
 
         //if let Some(event) = event_pump.poll_event() {
         for event in event_pump.poll_iter() {
+            // Treat analog triggers exactly like their mapped controller buttons.
+            let event = match event {
+                Event::ControllerAxisMotion { timestamp, which, axis, value } => {
+                    let (active, button) = match axis {
+                        Axis::LeftX | Axis::LeftY | Axis::RightX | Axis::RightY => {
+                            v_mouse.handle_axis(axis, value);
+                            continue;
+                        }
+                        Axis::TriggerLeft => (&mut left_trigger_active, Button::Paddle1),
+                        Axis::TriggerRight => (&mut right_trigger_active, Button::Paddle2),
+                        _ => continue,
+                    };
+                    if !*active && value > TRIGGER_PRESS_THRESHOLD {
+                        *active = true;
+                        Event::ControllerButtonDown { timestamp, which, button }
+                    } else if *active && value < TRIGGER_RELEASE_THRESHOLD {
+                        *active = false;
+                        Event::ControllerButtonUp { timestamp, which, button }
+                    } else {
+                        continue;
+                    }
+                }
+                event => event,
+            };
             match event {
                 // 控制器设备连接
                 Event::ControllerDeviceAdded { which, .. } => {
                     println!("控制器已连接: {}", which);
                     if controller.is_none() {
-                        controller = Some(game_controller_subsystem.open(which).unwrap());
+                        let opened = game_controller_subsystem.open(which).unwrap();
+                        game_controller_subsystem.update();
+                        v_mouse.calibrate_sticks([
+                            opened.axis(Axis::LeftX), opened.axis(Axis::LeftY),
+                            opened.axis(Axis::RightX), opened.axis(Axis::RightY),
+                        ]);
+                        controller = Some(opened);
                     }
                 }
 
@@ -416,6 +448,7 @@ async fn main() -> Result<(), String> {
                     if let Some(ref c) = controller {
                         if c.instance_id() == which {
                             controller = None;
+                            v_mouse.calibrate_sticks([0; 4]);
                         }
                     }
                 }
@@ -437,7 +470,8 @@ async fn main() -> Result<(), String> {
                         backbtn_pressed = true;
                     }
 
-                    if use_mouse && button == Button::Y {
+                    if keymap.is_mouse_button(button, use_mouse) {
+                        held_buttons.insert(button, None);
                         let ruffle_event = PlayerEvent::MouseDown {
                             //按下鼠标左键
                             x: mouse_x as f64,
@@ -451,11 +485,14 @@ async fn main() -> Result<(), String> {
                         println!("按下鼠标 mouse_x: {}, mouse_y:{}", mouse_x, mouse_y);
                     }
 
-                    if !use_mouse {
+                    if !keymap.is_mouse_button(button, use_mouse)
+                        && !keycodes::KeyMap::is_mouse_direction(button, use_mouse)
+                    {
                         if let Some(player) = playerbox.as_ref() {
                             let kc = keymap.button_to_keycode(button, dpad2wasd);
                             match keycodes::sdl2_keycode_to_ruffle_key_descriptor(kc) {
                                 Some(key_descriptor) => {
+                                    held_buttons.insert(button, Some(key_descriptor));
                                     let ruffle_event = PlayerEvent::KeyDown {
                                         key: key_descriptor,
                                     };
@@ -505,134 +542,20 @@ async fn main() -> Result<(), String> {
                         backbtn_pressed = false;
                     }
 
-                    if use_mouse && button == Button::Y {
-                        let ruffle_event = PlayerEvent::MouseUp {
-                            x: mouse_x as f64,
-                            y: mouse_y as f64,
-                            button: RMouseBtn::Left, // TODO
+                    if let Some(action) = held_buttons.remove(&button) {
+                        let event = match action {
+                            Some(key) => PlayerEvent::KeyUp { key },
+                            None => PlayerEvent::MouseUp {
+                                x: mouse_x as f64,
+                                y: mouse_y as f64,
+                                button: RMouseBtn::Left,
+                            },
                         };
                         if let Some(player) = playerbox.as_ref() {
-                            player.player.lock().unwrap().handle_event(ruffle_event);
-                        };
-                        println!("释放鼠标 mouse_x: {}, mouse_y:{}", mouse_x, mouse_y);
-                    }
-                    if !use_mouse {
-                        if let Some(player) = playerbox.as_ref() {
-                            let kc = keymap.button_to_keycode(button, dpad2wasd);
-                            match keycodes::sdl2_keycode_to_ruffle_key_descriptor(kc) {
-                                Some(key_descriptor) => {
-                                    let ruffle_event = PlayerEvent::KeyUp {
-                                        key: key_descriptor,
-                                    };
-                                    player.player.lock().unwrap().handle_event(ruffle_event);
-                                }
-                                None => {
-                                    println!("Failed to convert SDL2 keycode {} to Ruffle keycode and character.", kc);
-                                }
-                            }
+                            player.player.lock().unwrap().handle_event(event);
                         }
+                        needs_redraw = true;
                     }
-                }
-
-                // 控制器轴移动（摇杆）
-                Event::ControllerAxisMotion { axis, value, .. } => {
-                    //println!("轴移动: {:?} = {}", axis, value);
-                    //v_mouse.handle_axis(axis, value);
-
-                    match axis {
-                        Axis::TriggerLeft => {
-                            if !left_trigger_active && value > TRIGGER_PRESS_THRESHOLD {
-                                left_trigger_active = true;
-                                //按下扳机
-                                if let Some(player) = playerbox.as_ref() {
-                                    let kc = keymap.button_to_keycode(Button::Paddle1, dpad2wasd);
-                                    match keycodes::sdl2_keycode_to_ruffle_key_descriptor(kc) {
-                                        Some(key_descriptor) => {
-                                            let ruffle_event = PlayerEvent::KeyDown {
-                                                key: key_descriptor,
-                                            };
-                                            player.player.lock().unwrap().handle_event(ruffle_event);
-                                            if let LogicalKey::Character(c) = key_descriptor.logical_key {
-                                                let event = PlayerEvent::TextInput { codepoint: c };
-                                                log::info!("faking text input: {:?}", c);
-                                                player.player.lock().unwrap().handle_event(event);
-                                            }
-
-                                            needs_redraw = true;
-                                        }
-                                        None => {
-                                            println!("Failed to convert SDL2 keycode {} to Ruffle keycode and character.", kc);
-                                        }
-                                    }
-                                }
-                            }
-                            else if left_trigger_active && value < TRIGGER_RELEASE_THRESHOLD {
-                                left_trigger_active = false;
-                                // 释放扳机
-                                if let Some(player) = playerbox.as_ref() {
-                                    let kc = keymap.button_to_keycode(Button::Paddle1, dpad2wasd);
-                                    match keycodes::sdl2_keycode_to_ruffle_key_descriptor(kc) {
-                                        Some(key_descriptor) => {
-                                            let ruffle_event = PlayerEvent::KeyUp {
-                                                key: key_descriptor,
-                                            };
-                                            player.player.lock().unwrap().handle_event(ruffle_event);
-                                        }
-                                        None => {
-                                            println!("Failed to convert SDL2 keycode {} to Ruffle keycode and character.", kc);
-                                        }
-                                    }
-                                }
-                            }
-                        },
-                        Axis::TriggerRight => {
-                            if !right_trigger_active && value > TRIGGER_PRESS_THRESHOLD {
-                                right_trigger_active = true;
-                                //按下扳机
-                                if let Some(player) = playerbox.as_ref() {
-                                    let kc = keymap.button_to_keycode(Button::Paddle2, dpad2wasd);
-                                    match keycodes::sdl2_keycode_to_ruffle_key_descriptor(kc) {
-                                        Some(key_descriptor) => {
-                                            let ruffle_event = PlayerEvent::KeyDown {
-                                                key: key_descriptor,
-                                            };
-                                            player.player.lock().unwrap().handle_event(ruffle_event);
-                                            if let LogicalKey::Character(c) = key_descriptor.logical_key {
-                                                let event = PlayerEvent::TextInput { codepoint: c };
-                                                log::info!("faking text input: {:?}", c);
-                                                player.player.lock().unwrap().handle_event(event);
-                                            }
-
-                                            needs_redraw = true;
-                                        }
-                                        None => {
-                                            println!("Failed to convert SDL2 keycode {} to Ruffle keycode and character.", kc);
-                                        }
-                                    }
-                                }
-                            }
-                            else if right_trigger_active && value < TRIGGER_RELEASE_THRESHOLD {
-                                right_trigger_active = false;
-                                // 释放扳机
-                                if let Some(player) = playerbox.as_ref() {
-                                    let kc = keymap.button_to_keycode(Button::Paddle2, dpad2wasd);
-                                    match keycodes::sdl2_keycode_to_ruffle_key_descriptor(kc) {
-                                        Some(key_descriptor) => {
-                                            let ruffle_event = PlayerEvent::KeyUp {
-                                                key: key_descriptor,
-                                            };
-                                            player.player.lock().unwrap().handle_event(ruffle_event);
-                                        }
-                                        None => {
-                                            println!("Failed to convert SDL2 keycode {} to Ruffle keycode and character.", kc);
-                                        }
-                                    }
-                                }
-                            }
-                        },
-                        _ => {}
-                    }
-
                 }
 
                 Event::Quit { .. } => {
