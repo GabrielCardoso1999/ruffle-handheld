@@ -70,7 +70,7 @@ cargo build --release --target aarch64-unknown-linux-gnu -p sdl2test-flip
 
 | 组合键 | 功能 |
 |--------|------|
-| Select + Y | 切换鼠标模式 (X 键作为确认键) |
+| Select + Y | 切换鼠标模式 (X 键作为鼠标左键) |
 | Select + Start | 切换十字方向键为 WASD 模式 |
 
 ### 鼠标模式
@@ -80,6 +80,8 @@ cargo build --release --target aarch64-unknown-linux-gnu -p sdl2test-flip
 - X 键作为鼠标左键点击
 
 ## 自定义按键映射
+
+![Keymap](./img/2.png)
 
 ### 映射文件位置
 
@@ -144,7 +146,7 @@ Trimui 和 Miyoo Flip 在连接手柄时校准摇杆中心，启动程序时请�
 # W*H为屏幕分辨率 Q为渲染质量（low/medium/high，默认是high）
 ./sdl2test-u game.swf -W 640 -H 480 -Q low
 ```
-
+![Hobo](./img/1.png)
 
 ## 许可证
 
