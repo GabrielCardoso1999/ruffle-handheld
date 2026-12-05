@@ -19,7 +19,11 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Compilar sdl2test-u
-        run: cargo build --release -p sdl2test-u
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: gcc
+        run: |
+          rm -f .cargo/config.toml .cargo/config
+          cargo build --release -p sdl2test-u
 
       - name: Gerar arquivo para download
         uses: actions/upload-artifact@v4
