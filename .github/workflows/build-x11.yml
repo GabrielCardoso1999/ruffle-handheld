@@ -1,0 +1,28 @@
+name: Compilar sdl2test-u ARM64
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04-arm
+    steps:
+      - name: Baixar codigo
+        uses: actions/checkout@v4
+
+      - name: Instalar dependencias
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config default-jdk libsdl2-dev libgles2-mesa-dev libudev-dev libasound2-dev
+
+      - name: Instalar Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Compilar sdl2test-u
+        run: cargo build --release -p sdl2test-u
+
+      - name: Gerar arquivo para download
+        uses: actions/upload-artifact@v4
+        with:
+          name: sdl2test-u-arm64
+          path: target/release/sdl2test-u
