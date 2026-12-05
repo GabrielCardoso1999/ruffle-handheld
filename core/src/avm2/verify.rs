@@ -23,6 +23,8 @@ use swf::error::Error as AbcReadError;
 #[derive(Collect)]
 #[collect(no_drop)]
 pub struct VerifiedMethodInfo<'gc> {
+    #[cfg(feature = "avm2_native_methods")]
+    pub(super) native: Option<Box<crate::avm2::native_methods::Plan>>,
     pub parsed_code: Vec<Op<'gc>>,
 
     pub exceptions: Vec<Exception<'gc>>,
@@ -522,7 +524,51 @@ pub fn verify_method<'gc>(
     verified_code.shrink_to_fit();
     new_exceptions.shrink_to_fit();
 
+    #[cfg(feature = "avm2_native_methods")]
+    let native = if activation.context.avm2.native_methods_enabled
+        && activation.avm2().optimizer_enabled()
+        && new_exceptions.is_empty()
+        && !method.is_variadic()
+        && !cfg!(any(feature = "avm_debug", feature = "tracy_avm"))
+    {
+        crate::avm2::native_methods::Plan::recognize(
+            &verified_code,
+            body.num_locals,
+            activation.context.avm2.native_extended_methods_enabled,
+        )
+    } else {
+        None
+    };
+
+    #[cfg(feature = "avm2_native_diagnostics")]
+    if let Some(dir) = std::env::var_os("TRIMUI_NATIVE_AUDIT_DIR") {
+        let mut label = crate::string::WString::new();
+        crate::avm2::function::display_function(&mut label, method);
+        let label = label.to_utf8_lossy();
+        if label.starts_with("Box2D.") && verified_code.len() <= 4096 {
+            let dir = std::path::Path::new(&dir);
+            let _ = std::fs::create_dir_all(dir);
+            let text = verified_code
+                .iter()
+                .enumerate()
+                .map(|(i, op)| format!("{i}: {op:?}\n"))
+                .collect::<String>();
+            let _ = std::fs::write(dir.join(format!("{}.ir", method.abc_method_index())), text);
+            eprintln!(
+                "NATIVE_DIAGNOSTIC method={label} id={} params={} ops={} plan={}",
+                method.abc_method_index(),
+                method.resolved_param_config().len(),
+                verified_code.len(),
+                native
+                    .as_ref()
+                    .map_or_else(|| "none".into(), |p| p.diagnostic_name())
+            );
+        }
+    }
+
     Ok(VerifiedMethodInfo {
+        #[cfg(feature = "avm2_native_methods")]
+        native,
         parsed_code: verified_code,
         exceptions: new_exceptions,
     })

@@ -4,6 +4,9 @@ mod nop_remover;
 mod peephole;
 mod type_aware;
 
+#[cfg(test)]
+mod numeric_tests;
+
 use crate::avm2::activation::Activation;
 use crate::avm2::error::Error;
 use crate::avm2::method::{Method, ResolvedParamConfig};
@@ -32,6 +35,13 @@ pub fn optimize<'gc>(
     // zero-length jumps, which usually reduces the number of blocks in obfuscated code.
     peephole::preprocess_peephole(code_slice);
 
+    if method_exceptions.is_empty()
+        && activation.avm2().optimizer_enabled()
+        && !cfg!(feature = "avm_debug")
+    {
+        peephole::propagate_entry_booleans(code_slice, &jump_targets);
+    }
+
     type_aware::type_aware_optimize(
         activation,
         method,
@@ -41,9 +51,26 @@ pub fn optimize<'gc>(
         &mut jump_targets,
     )?;
 
+    if method_exceptions.is_empty()
+        && activation.avm2().optimizer_enabled()
+        && !cfg!(feature = "avm_debug")
+    {
+        peephole::eliminate_unused_boolean_prefix(code_slice, &jump_targets);
+    }
     peephole::postprocess_peephole(code_slice, &jump_targets, !method_exceptions.is_empty());
 
     dce::eliminate_dead_code(code_slice, &jump_targets);
+
+    if method_exceptions.is_empty()
+        && activation.avm2().optimizer_enabled()
+        && !cfg!(feature = "avm_debug")
+    {
+        type_aware::recalculate_jump_targets(code_slice, method_exceptions, &mut jump_targets);
+        peephole::eliminate_unused_boolean_prefix(code_slice, &jump_targets);
+        peephole::postprocess_peephole(code_slice, &jump_targets, false);
+        type_aware::recalculate_jump_targets(code_slice, method_exceptions, &mut jump_targets);
+        dce::eliminate_dead_code(code_slice, &jump_targets);
+    }
 
     nop_remover::remove_nops(code, method_exceptions);
 

@@ -4177,14 +4177,51 @@ fn resize_readback_rgba(src: &[u8], src_width: u32, src_height: u32, dst_width: 
     if src_width == 0 || src_height == 0 || dst_width == 0 || dst_height == 0 {
         return dst;
     }
-    for y in 0..dst_height {
-        let src_y = ((y as u64 * src_height as u64) / dst_height as u64).min(src_height as u64 - 1) as u32;
-        for x in 0..dst_width {
-            let src_x = ((x as u64 * src_width as u64) / dst_width as u64).min(src_width as u64 - 1) as u32;
-            let src_index = (src_y as usize * src_width as usize + src_x as usize) * 4;
-            let dst_index = (y as usize * dst_width as usize + x as usize) * 4;
-            dst[dst_index..dst_index + 4].copy_from_slice(&src[src_index..src_index + 4]);
+    let src_stride = src_width as usize * 4;
+    let dst_stride = dst_width as usize * 4;
+    // X coordinates are the same on every row. Compute divisions once per
+    // column rather than once per pixel, retaining exact nearest-neighbor rules.
+    let columns: Vec<usize> = if src_width != dst_width {
+        (0..dst_width)
+            .map(|x| ((x as u64 * src_width as u64) / dst_width as u64) as usize * 4)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    // Mapped readback buffers can be uncached. Read each source row in bulk
+    // before expanding it, rather than repeatedly loading individual pixels
+    // from GPU memory. This uses only one source row of temporary storage.
+    let mut cached_row = if src_width < dst_width {
+        vec![0; src_stride]
+    } else {
+        Vec::new()
+    };
+    let mut previous_src_y = None;
+    for y in 0..dst_height as usize {
+        let src_y = (y as u64 * src_height as u64 / dst_height as u64) as usize;
+        let dst_start = y * dst_stride;
+        if previous_src_y == Some(src_y) {
+            // Upscaling repeats rows. Reuse the expanded CPU row instead of
+            // reading the same mapped GPU buffer again.
+            dst.copy_within(dst_start - dst_stride..dst_start, dst_start);
+            continue;
         }
+        let src_row = &src[src_y * src_stride..(src_y + 1) * src_stride];
+        let src_row = if !cached_row.is_empty() {
+            cached_row.copy_from_slice(src_row);
+            cached_row.as_slice()
+        } else {
+            src_row
+        };
+        let dst_row = &mut dst[dst_start..dst_start + dst_stride];
+        if src_width == dst_width {
+            dst_row.copy_from_slice(src_row);
+        } else {
+            for (pixel, &offset) in dst_row.chunks_exact_mut(4).zip(&columns) {
+                pixel.copy_from_slice(&src_row[offset..offset + 4]);
+            }
+        }
+        previous_src_y = Some(src_y);
     }
     dst
 }
@@ -5176,6 +5213,40 @@ impl CommandHandler for GlRenderBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn readback_resize_matches_nearest_neighbor_for_all_small_dimensions() {
+        // Covers up/down scaling, non-integral ratios, repeated rows, equal
+        // widths, empty images and arbitrary RGBA bytes (including alpha).
+        for src_width in 0..=7 {
+            for src_height in 0..=7 {
+                let src: Vec<u8> = (0..rgba_texture_bytes(src_width, src_height))
+                    .map(|i| (i * 73 + 19) as u8)
+                    .collect();
+                for dst_width in 0..=9 {
+                    for dst_height in 0..=9 {
+                        let mut expected = vec![0; rgba_texture_bytes(dst_width, dst_height)];
+                        if src_width > 0 && src_height > 0 && dst_width > 0 && dst_height > 0 {
+                            for y in 0..dst_height {
+                                for x in 0..dst_width {
+                                    let sx = x * src_width / dst_width;
+                                    let sy = y * src_height / dst_height;
+                                    let s = (sy * src_width + sx) as usize * 4;
+                                    let d = (y * dst_width + x) as usize * 4;
+                                    expected[d..d + 4].copy_from_slice(&src[s..s + 4]);
+                                }
+                            }
+                        }
+                        assert_eq!(
+                            resize_readback_rgba(&src, src_width, src_height, dst_width, dst_height),
+                            expected,
+                            "{src_width}x{src_height} -> {dst_width}x{dst_height}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn bitmap_conversion_matches_render_bitmap_conversion() {

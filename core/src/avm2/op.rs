@@ -12,6 +12,39 @@ use std::cell::Cell;
 #[collect(no_drop)]
 pub enum Op<'gc> {
     Add,
+    // These internal ops require primitive numeric operands, proven by the
+    // type-aware optimizer. Integers may still use either Value representation.
+    AddNumeric,
+    SubtractNumeric,
+    MultiplyNumeric,
+    DivideNumeric,
+    ModuloNumeric,
+    EqualsNumeric,
+    LessThanNumeric,
+    LessEqualsNumeric,
+    GreaterThanNumeric,
+    GreaterEqualsNumeric,
+    // Final peephole pass: numeric comparison immediately followed by a branch.
+    IfEqualsNumeric {
+        offset: usize,
+        jump_if_true: bool,
+    },
+    IfLessThanNumeric {
+        offset: usize,
+        jump_if_true: bool,
+    },
+    IfLessEqualsNumeric {
+        offset: usize,
+        jump_if_true: bool,
+    },
+    IfGreaterThanNumeric {
+        offset: usize,
+        jump_if_true: bool,
+    },
+    IfGreaterEqualsNumeric {
+        offset: usize,
+        jump_if_true: bool,
+    },
     AddI,
     ApplyType {
         num_types: u32,

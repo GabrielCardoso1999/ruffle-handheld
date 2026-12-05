@@ -27,6 +27,11 @@ pub fn remove_nops<'gc>(code: &mut Vec<Op<'gc>>, exceptions: &mut [Exception<'gc
     for op in code {
         match op {
             Op::IfTrue { offset }
+            | Op::IfEqualsNumeric { offset, .. }
+            | Op::IfLessThanNumeric { offset, .. }
+            | Op::IfLessEqualsNumeric { offset, .. }
+            | Op::IfGreaterThanNumeric { offset, .. }
+            | Op::IfGreaterEqualsNumeric { offset, .. }
             | Op::IfFalse { offset }
             | Op::Jump { offset }
             | Op::PopJump { offset } => {

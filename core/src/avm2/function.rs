@@ -200,7 +200,8 @@ pub fn exec<'gc>(
         MethodKind::Native { .. } => super::profile::Kind::Native,
         MethodKind::Bytecode { .. } => super::profile::Kind::Bytecode,
     };
-    let _profile = super::profile::Profiler::method(&activation.context.avm2.profiler, method, kind);
+    let _profile =
+        super::profile::Profiler::method(&activation.context.avm2.profiler, method, kind);
     let mc = activation.gc();
 
     let caller_dxns = activation.default_xml_namespace();
@@ -230,9 +231,10 @@ pub fn exec<'gc>(
 
             let arguments = activation.resolve_parameters(method, arguments, signature)?;
             if let Some(profile) = &activation.context.avm2.profiler {
-                profile.borrow_mut().record_native_arguments(arguments.len(), arguments.spilled());
+                profile
+                    .borrow_mut()
+                    .record_native_arguments(arguments.len(), arguments.spilled());
             }
-
 
             #[cfg(feature = "tracy_avm")]
             let _span = {
@@ -249,7 +251,37 @@ pub fn exec<'gc>(
 
             native_method(&mut activation, receiver, &arguments)
         }
-        MethodKind::Bytecode { .. } => {
+        MethodKind::Bytecode { verified_info } => {
+            #[cfg(any(feature = "avm_debug", feature = "tracy_avm"))]
+            let _ = verified_info;
+
+            // Pure, already verified leaf methods need neither locals nor an
+            // operand frame. Other methods retain the full invocation path.
+            #[cfg(not(any(feature = "avm_debug", feature = "tracy_avm")))]
+            if arguments.len() == 0 && activation.avm2().optimizer_enabled() {
+                if let Some(info) = verified_info.get() {
+                    if let Some(value) = super::leaf::try_call(method, info, receiver) {
+                        activation.context.avm2.push_call(mc, method);
+                        let result = activation.timeout_check().map(|()| value);
+                        activation.context.avm2.pop_call(mc);
+                        return result;
+                    }
+                }
+            }
+
+            #[cfg(feature = "avm2_native_methods")]
+            if activation.context.avm2.native_methods_enabled {
+                if let Some(info) = verified_info.get() {
+                    if super::native_methods::fast::could_call(info, arguments.len()) {
+                        if let Some(result) = super::native_methods::fast::try_call(
+                            method, info, receiver, arguments, activation,
+                        ) {
+                            return result;
+                        }
+                    }
+                }
+            }
+
             // We must initialize the stack frame here so the lifetime works out
             let stack = activation.context.avm2.stack;
             let stack_frame = stack.get_stack_frame(method);
@@ -258,7 +290,9 @@ pub fn exec<'gc>(
             // but avoiding moving an Activation around helps perf
             let mut activation = Activation::from_nothing(activation.context);
             let prepare_profile = super::profile::Profiler::method(
-                &activation.context.avm2.profiler, method, super::profile::Kind::Prepare,
+                &activation.context.avm2.profiler,
+                method,
+                super::profile::Kind::Prepare,
             );
             let initialized = activation.init_from_method(
                 method,

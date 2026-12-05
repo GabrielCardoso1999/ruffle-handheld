@@ -1,0 +1,30 @@
+PushDouble { value: NaN }
+SetLocal { index: 2 }
+GetScriptGlobals { script: _ }
+GetSlot { index: 3 }
+GetLocal { index: 1 }
+CallNative { method: _, num_args: 1, push_return_value: true }
+SetLocal { index: 2 }
+GetScriptGlobals { script: _ }
+GetSlot { index: 3 }
+GetLocal { index: 1 }
+CallNative { method: _, num_args: 1, push_return_value: true }
+SetLocal { index: 3 }
+GetLocal { index: 0 }
+GetSlot { index: 0 }
+GetLocal { index: 2 }
+SetSlotNoCoerce { index: 0 }
+GetLocal { index: 0 }
+GetSlot { index: 1 }
+GetLocal { index: 3 }
+Negate
+SetSlotNoCoerce { index: 0 }
+GetLocal { index: 0 }
+GetSlot { index: 0 }
+GetLocal { index: 3 }
+SetSlotNoCoerce { index: 1 }
+GetLocal { index: 0 }
+GetSlot { index: 1 }
+GetLocal { index: 2 }
+SetSlotNoCoerce { index: 1 }
+ReturnVoid { return_type: _ }

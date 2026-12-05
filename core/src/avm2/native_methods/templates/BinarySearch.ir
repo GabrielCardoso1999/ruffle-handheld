@@ -1,0 +1,52 @@
+PushShort { value: 0 }
+SetLocal { index: 6 }
+PushNull
+SetLocal { index: 7 }
+PushShort { value: 0 }
+SetLocal { index: 4 }
+GetLocal { index: 2 }
+Decrement
+CoerceI
+SetLocal { index: 5 }
+Jump { offset: 45 }
+GetLocal { index: 4 }
+GetLocal { index: 5 }
+AddNumeric
+PushShort { value: 2 }
+DivideNumeric
+CoerceI
+SetLocal { index: 6 }
+GetLocal { index: 1 }
+GetLocal { index: 6 }
+GetPropertyFast { multiname: _ }
+Coerce { class: _ }
+StoreLocal { index: 7 }
+GetSlot { index: 0 }
+GetLocal { index: 3 }
+IfGreaterThanNumeric { offset: 31, jump_if_true: false }
+GetLocal { index: 6 }
+Decrement
+CoerceI
+SetLocal { index: 5 }
+Jump { offset: 45 }
+GetLocal { index: 7 }
+GetSlot { index: 0 }
+GetLocal { index: 3 }
+IfLessThanNumeric { offset: 41, jump_if_true: false }
+GetLocal { index: 6 }
+PushShort { value: 1 }
+AddNumeric
+CoerceI
+SetLocal { index: 4 }
+Jump { offset: 45 }
+GetScriptGlobals { script: _ }
+GetLocal { index: 6 }
+CoerceUSwapPop
+ReturnValue { return_type: _ }
+GetLocal { index: 4 }
+GetLocal { index: 5 }
+IfLessEqualsNumeric { offset: 11, jump_if_true: true }
+GetScriptGlobals { script: _ }
+GetLocal { index: 4 }
+CoerceUSwapPop
+ReturnValue { return_type: _ }

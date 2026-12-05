@@ -1,0 +1,129 @@
+PushDouble { value: NaN }
+SetLocal { index: 4 }
+PushDouble { value: NaN }
+SetLocal { index: 5 }
+PushShort { value: 1 }
+GetLocal { index: 0 }
+GetSlot { index: 5 }
+SubtractNumeric
+GetScriptGlobals { script: _ }
+GetSlot { index: 11 }
+GetSlot { index: 1 }
+IfGreaterThanNumeric { offset: 71, jump_if_true: false }
+GetLocal { index: 2 }
+GetLocal { index: 0 }
+GetSlot { index: 5 }
+SubtractNumeric
+PushShort { value: 1 }
+GetLocal { index: 0 }
+GetSlot { index: 5 }
+SubtractNumeric
+DivideNumeric
+SetLocal { index: 4 }
+GetLocal { index: 1 }
+GetSlot { index: 0 }
+PushShort { value: 1 }
+GetLocal { index: 4 }
+SubtractNumeric
+GetLocal { index: 0 }
+GetSlot { index: 1 }
+GetSlot { index: 0 }
+MultiplyNumeric
+GetLocal { index: 4 }
+GetLocal { index: 0 }
+GetSlot { index: 2 }
+GetSlot { index: 0 }
+MultiplyNumeric
+AddNumeric
+SetSlotNoCoerce { index: 0 }
+GetLocal { index: 1 }
+GetSlot { index: 0 }
+PushShort { value: 1 }
+GetLocal { index: 4 }
+SubtractNumeric
+GetLocal { index: 0 }
+GetSlot { index: 1 }
+GetSlot { index: 1 }
+MultiplyNumeric
+GetLocal { index: 4 }
+GetLocal { index: 0 }
+GetSlot { index: 2 }
+GetSlot { index: 1 }
+MultiplyNumeric
+AddNumeric
+SetSlotNoCoerce { index: 1 }
+PushShort { value: 1 }
+GetLocal { index: 4 }
+SubtractNumeric
+GetLocal { index: 0 }
+GetSlot { index: 3 }
+MultiplyNumeric
+GetLocal { index: 4 }
+GetLocal { index: 0 }
+GetSlot { index: 4 }
+MultiplyNumeric
+AddNumeric
+SetLocal { index: 5 }
+GetLocal { index: 1 }
+GetSlot { index: 1 }
+GetLocal { index: 5 }
+CallMethod { index: 3, num_args: 1, push_return_value: false }
+Jump { offset: 81 }
+GetLocal { index: 1 }
+GetSlot { index: 0 }
+GetLocal { index: 0 }
+GetSlot { index: 2 }
+CallMethod { index: 5, num_args: 1, push_return_value: false }
+GetLocal { index: 1 }
+GetSlot { index: 1 }
+GetLocal { index: 0 }
+GetSlot { index: 4 }
+CallMethod { index: 3, num_args: 1, push_return_value: false }
+GetLocal { index: 1 }
+GetSlot { index: 1 }
+SetLocal { index: 3 }
+GetLocal { index: 1 }
+GetSlot { index: 0 }
+GetLocal { index: 1 }
+GetSlot { index: 0 }
+GetSlot { index: 0 }
+GetLocal { index: 3 }
+GetSlot { index: 0 }
+GetSlot { index: 0 }
+GetLocal { index: 0 }
+GetSlot { index: 0 }
+GetSlot { index: 0 }
+MultiplyNumeric
+GetLocal { index: 3 }
+GetSlot { index: 1 }
+GetSlot { index: 0 }
+GetLocal { index: 0 }
+GetSlot { index: 0 }
+GetSlot { index: 1 }
+MultiplyNumeric
+AddNumeric
+SubtractNumeric
+SetSlotNoCoerce { index: 0 }
+GetLocal { index: 1 }
+GetSlot { index: 0 }
+GetLocal { index: 1 }
+GetSlot { index: 0 }
+GetSlot { index: 1 }
+GetLocal { index: 3 }
+GetSlot { index: 0 }
+GetSlot { index: 1 }
+GetLocal { index: 0 }
+GetSlot { index: 0 }
+GetSlot { index: 0 }
+MultiplyNumeric
+GetLocal { index: 3 }
+GetSlot { index: 1 }
+GetSlot { index: 1 }
+GetLocal { index: 0 }
+GetSlot { index: 0 }
+GetSlot { index: 1 }
+MultiplyNumeric
+AddNumeric
+SubtractNumeric
+SetSlotNoCoerce { index: 1 }
+ReturnVoid { return_type: _ }

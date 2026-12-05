@@ -1,4 +1,6 @@
 //! Activation frames
+#[cfg(feature = "avm2_native_methods")]
+mod native_methods;
 
 use crate::avm2::Multiname;
 use crate::avm2::Namespace;
@@ -709,6 +711,13 @@ impl<'a, 'gc> Activation<'a, 'gc> {
 
         self.timeout_check()?;
 
+        #[cfg(feature = "avm2_native_methods")]
+        if let Some(plan) = &verified_info.native {
+            if self.context.avm2.native_methods_enabled && !self.avm2().show_debug_output() {
+                return self.run_native_method(plan, opcodes);
+            }
+        }
+
         let mut ip = 0;
 
         loop {
@@ -813,6 +822,43 @@ impl<'a, 'gc> Activation<'a, 'gc> {
                 Op::ConvertO => self.op_convert_o(),
                 Op::ConvertS => self.op_convert_s(),
                 Op::Add => self.op_add(),
+                Op::AddNumeric => self.op_binary_numeric(|a, b| match (a, b) {
+                    (Value::Integer(a), Value::Integer(b)) => (a + b).into(),
+                    _ => (a.as_f64() + b.as_f64()).into(),
+                }),
+                Op::SubtractNumeric => self.op_binary_numeric(|a, b| match (a, b) {
+                    (Value::Integer(a), Value::Integer(b)) => (a - b).into(),
+                    _ => (a.as_f64() - b.as_f64()).into(),
+                }),
+                Op::MultiplyNumeric => self.op_binary_numeric(|a, b| {
+                    if let (Value::Integer(a), Value::Integer(b)) = (a, b) {
+                        if let Some(product) = a.checked_mul(b) {
+                            return product.into();
+                        }
+                    }
+                    (a.as_f64() * b.as_f64()).into()
+                }),
+                Op::DivideNumeric => {
+                    self.op_binary_numeric(|a, b| (a.as_f64() / b.as_f64()).into())
+                }
+                Op::ModuloNumeric => {
+                    self.op_binary_numeric(|a, b| (a.as_f64() % b.as_f64()).into())
+                }
+                Op::EqualsNumeric => {
+                    self.op_binary_numeric(|a, b| (a.as_f64() == b.as_f64()).into())
+                }
+                Op::LessThanNumeric => {
+                    self.op_binary_numeric(|a, b| (a.as_f64() < b.as_f64()).into())
+                }
+                Op::LessEqualsNumeric => {
+                    self.op_binary_numeric(|a, b| (a.as_f64() <= b.as_f64()).into())
+                }
+                Op::GreaterThanNumeric => {
+                    self.op_binary_numeric(|a, b| (a.as_f64() > b.as_f64()).into())
+                }
+                Op::GreaterEqualsNumeric => {
+                    self.op_binary_numeric(|a, b| (a.as_f64() >= b.as_f64()).into())
+                }
                 Op::AddI => self.op_add_i(),
                 Op::BitAnd => self.op_bitand(),
                 Op::BitNot => self.op_bitnot(),
@@ -892,6 +938,51 @@ impl<'a, 'gc> Activation<'a, 'gc> {
                 Op::Throw => self.op_throw(),
 
                 // Branch ops
+                Op::IfEqualsNumeric {
+                    offset,
+                    jump_if_true,
+                } => {
+                    if self.check_numeric_branch(|a, b| a == b, *jump_if_true)? {
+                        ip = *offset;
+                    }
+                    continue;
+                }
+                Op::IfLessThanNumeric {
+                    offset,
+                    jump_if_true,
+                } => {
+                    if self.check_numeric_branch(|a, b| a < b, *jump_if_true)? {
+                        ip = *offset;
+                    }
+                    continue;
+                }
+                Op::IfLessEqualsNumeric {
+                    offset,
+                    jump_if_true,
+                } => {
+                    if self.check_numeric_branch(|a, b| a <= b, *jump_if_true)? {
+                        ip = *offset;
+                    }
+                    continue;
+                }
+                Op::IfGreaterThanNumeric {
+                    offset,
+                    jump_if_true,
+                } => {
+                    if self.check_numeric_branch(|a, b| a > b, *jump_if_true)? {
+                        ip = *offset;
+                    }
+                    continue;
+                }
+                Op::IfGreaterEqualsNumeric {
+                    offset,
+                    jump_if_true,
+                } => {
+                    if self.check_numeric_branch(|a, b| a >= b, *jump_if_true)? {
+                        ip = *offset;
+                    }
+                    continue;
+                }
                 Op::Jump { offset } => {
                     self.timeout_check()?;
 
@@ -998,7 +1089,7 @@ impl<'a, 'gc> Activation<'a, 'gc> {
     }
 
     #[inline(always)]
-    fn timeout_check(&mut self) -> Result<(), Error<'gc>> {
+    pub(super) fn timeout_check(&mut self) -> Result<(), Error<'gc>> {
         *self.context.actions_since_timeout_check += 1;
         if *self.context.actions_since_timeout_check >= 10000 {
             *self.context.actions_since_timeout_check = 0;
@@ -2065,6 +2156,31 @@ impl<'a, 'gc> Activation<'a, 'gc> {
             return Err(make_error_1123(self, class));
         }
         Ok(())
+    }
+
+    fn op_binary_numeric(
+        &mut self,
+        operation: impl FnOnce(Value<'gc>, Value<'gc>) -> Value<'gc>,
+    ) -> Result<(), Error<'gc>> {
+        // Numeric operands cannot call user code or throw during conversion.
+        // Keep the left operand's stack cell and replace it with the result.
+        let right = self.pop_stack();
+        let left = self.stack.stack_top();
+        left.set(operation(left.get(), right));
+        Ok(())
+    }
+
+    fn check_numeric_branch(
+        &mut self,
+        comparison: impl FnOnce(f64, f64) -> bool,
+        jump_if_true: bool,
+    ) -> Result<bool, Error<'gc>> {
+        self.timeout_check()?;
+        let right = self.pop_stack().as_f64();
+        let left = self.pop_stack().as_f64();
+        // Invert the boolean result, not the comparison: e.g. !(NaN < 0)
+        // is true while NaN >= 0 is false.
+        Ok(comparison(left, right) == jump_if_true)
     }
 
     fn op_add(&mut self) -> Result<(), Error<'gc>> {

@@ -60,31 +60,35 @@ mod filters;
 mod flv;
 mod function;
 pub mod globals;
+#[cfg(not(any(feature = "avm_debug", feature = "tracy_avm")))]
+mod leaf;
 mod metadata;
 mod method;
 mod multiname;
 mod namespace;
+#[cfg(feature = "avm2_native_methods")]
+mod native_methods;
 pub mod object;
 mod object_census;
-mod slot_storage;
 mod op;
 mod optimizer;
 mod parameters;
 mod profile;
-mod property_cache;
-#[cfg(test)]
-pub(crate) mod test_utils;
 pub mod property;
+mod property_cache;
 mod property_map;
 mod qname;
 mod regexp;
 mod scope;
 pub mod script;
+mod slot_storage;
 #[cfg(feature = "known_stubs")]
 pub mod specification;
 mod stack;
 mod string;
 mod stubs;
+#[cfg(test)]
+pub(crate) mod test_utils;
 mod traits;
 mod value;
 pub mod vector;
@@ -208,6 +212,10 @@ pub struct Avm2<'gc> {
     pub debug_output: bool,
 
     pub optimizer_enabled: bool,
+    #[cfg(feature = "avm2_native_methods")]
+    pub native_methods_enabled: bool,
+    #[cfg(feature = "avm2_native_methods")]
+    pub(super) native_extended_methods_enabled: bool,
 }
 
 /// Components of the nested AVM2 timeline lifecycle, for optional profiling.
@@ -230,14 +238,20 @@ impl<'gc> Avm2<'gc> {
     }
 
     pub(crate) fn profile_object(&mut self, object: Object<'gc>) {
-        if let Some(census) = &mut self.object_census { census.register(object); }
+        if let Some(census) = &mut self.object_census {
+            census.register(object);
+        }
     }
 
     pub(crate) fn report_profile(&mut self, mc: &Mutation<'gc>) {
         if let Some(profile) = &self.profiler {
             if profile.borrow_mut().report() {
-                if let Some(census) = &mut self.object_census { census.report(mc); }
-                if let Some(cache) = &self.slot_layout_cache { cache.report(); }
+                if let Some(census) = &mut self.object_census {
+                    census.report(mc);
+                }
+                if let Some(cache) = &self.slot_layout_cache {
+                    cache.report();
+                }
             }
         }
     }
@@ -259,8 +273,10 @@ impl<'gc> Avm2<'gc> {
             property_cache: property_cache::PropertyCache::from_env(),
             timeline_script_cache_enabled: std::env::var_os("TRIMUI_DISABLE_SCRIPT_TREE_CACHE")
                 .is_none(),
-            timeline_construct_cache_enabled: std::env::var_os("TRIMUI_DISABLE_CONSTRUCT_TREE_CACHE")
-                .is_none(),
+            timeline_construct_cache_enabled: std::env::var_os(
+                "TRIMUI_DISABLE_CONSTRUCT_TREE_CACHE",
+            )
+            .is_none(),
             object_census: object_census::ObjectCensus::from_env(),
             slot_layout_cache: None,
             player_version,
@@ -296,6 +312,16 @@ impl<'gc> Avm2<'gc> {
             debug_output: false,
 
             optimizer_enabled: true,
+            #[cfg(feature = "avm2_native_methods")]
+            native_methods_enabled: std::env::var_os("TRIMUI_NATIVE_METHODS").as_deref()
+                != Some(std::ffi::OsStr::new("0")),
+            #[cfg(feature = "avm2_native_methods")]
+            // Extended templates are experimental until a paired game run
+            // establishes a benefit over the original four-method baseline.
+            native_extended_methods_enabled: matches!(
+                std::env::var("TRIMUI_NATIVE_METHODS").as_deref(),
+                Ok("1" | "extended")
+            ),
         }
     }
 

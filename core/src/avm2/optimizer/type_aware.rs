@@ -101,6 +101,12 @@ impl<'gc> OptValue<'gc> {
         matches!(self.constant_value, Some(ConstantValue::Null))
     }
 
+    fn is_numeric(self) -> bool {
+        self.class.is_some_and(|class| {
+            class.is_builtin_int() || class.is_builtin_uint() || class.is_builtin_number()
+        })
+    }
+
     // Returns true if the value is guaranteed to be neither Null nor Undefined.
     pub fn not_null(self) -> bool {
         if self.not_null {
@@ -871,6 +877,25 @@ fn abstract_interpret_ops<'gc>(
             | Op::LessThan
             | Op::GreaterThan
             | Op::GreaterEquals => {
+                let right = stack.pop(activation)?;
+                let left = stack.pop(activation)?;
+                if left.is_numeric() && right.is_numeric() {
+                    optimize_op_to!(match op.get() {
+                        Op::Equals | Op::StrictEquals => Op::EqualsNumeric,
+                        Op::LessEquals => Op::LessEqualsNumeric,
+                        Op::LessThan => Op::LessThanNumeric,
+                        Op::GreaterThan => Op::GreaterThanNumeric,
+                        Op::GreaterEquals => Op::GreaterEqualsNumeric,
+                        _ => unreachable!(),
+                    });
+                }
+                stack.push_class(activation, types.boolean)?;
+            }
+            Op::EqualsNumeric
+            | Op::LessThanNumeric
+            | Op::LessEqualsNumeric
+            | Op::GreaterThanNumeric
+            | Op::GreaterEqualsNumeric => {
                 stack.pop(activation)?;
                 stack.pop(activation)?;
                 stack.push_class(activation, types.boolean)?;
@@ -978,13 +1003,8 @@ fn abstract_interpret_ops<'gc>(
             Op::Add => {
                 let value2 = stack.pop(activation)?;
                 let value1 = stack.pop(activation)?;
-                if (value1.class == Some(types.int)
-                    || value1.class == Some(types.uint)
-                    || value1.class == Some(types.number))
-                    && (value2.class == Some(types.int)
-                        || value2.class == Some(types.uint)
-                        || value2.class == Some(types.number))
-                {
+                if value1.is_numeric() && value2.is_numeric() {
+                    optimize_op_to!(Op::AddNumeric);
                     stack.push_class(activation, types.number)?;
                 } else if (value1.class == Some(types.string) && value1.not_null())
                     || (value2.class == Some(types.string) && value2.not_null())
@@ -994,22 +1014,25 @@ fn abstract_interpret_ops<'gc>(
                     stack.push_any(activation)?;
                 }
             }
-            Op::Subtract => {
-                stack.pop(activation)?;
-                stack.pop(activation)?;
+            Op::Subtract | Op::Multiply | Op::Divide | Op::Modulo => {
+                let right = stack.pop(activation)?;
+                let left = stack.pop(activation)?;
+                if left.is_numeric() && right.is_numeric() {
+                    optimize_op_to!(match op.get() {
+                        Op::Subtract => Op::SubtractNumeric,
+                        Op::Multiply => Op::MultiplyNumeric,
+                        Op::Divide => Op::DivideNumeric,
+                        Op::Modulo => Op::ModuloNumeric,
+                        _ => unreachable!(),
+                    });
+                }
                 stack.push_class(activation, types.number)?;
             }
-            Op::Multiply => {
-                stack.pop(activation)?;
-                stack.pop(activation)?;
-                stack.push_class(activation, types.number)?;
-            }
-            Op::Divide => {
-                stack.pop(activation)?;
-                stack.pop(activation)?;
-                stack.push_class(activation, types.number)?;
-            }
-            Op::Modulo => {
+            Op::AddNumeric
+            | Op::SubtractNumeric
+            | Op::MultiplyNumeric
+            | Op::DivideNumeric
+            | Op::ModuloNumeric => {
                 stack.pop(activation)?;
                 stack.pop(activation)?;
                 stack.push_class(activation, types.number)?;
@@ -1245,8 +1268,13 @@ fn abstract_interpret_ops<'gc>(
                 let local_type = locals.at(index as usize);
                 stack.push(activation, local_type)?;
             }
-            Op::StoreLocal { .. } => {
-                unreachable!("Only the peephole optimizer emits StoreLocal")
+            Op::StoreLocal { .. }
+            | Op::IfEqualsNumeric { .. }
+            | Op::IfLessThanNumeric { .. }
+            | Op::IfLessEqualsNumeric { .. }
+            | Op::IfGreaterThanNumeric { .. }
+            | Op::IfGreaterEqualsNumeric { .. } => {
+                unreachable!("Only the final peephole optimizer emits this op")
             }
             Op::FindPropStrict { multiname } | Op::FindProperty { multiname } => {
                 let outer_scope = activation.outer();
@@ -2325,7 +2353,7 @@ fn optimize_call_property<'gc>(
     Ok(None)
 }
 
-fn recalculate_jump_targets<'gc>(
+pub(super) fn recalculate_jump_targets<'gc>(
     ops: &[Cell<Op<'gc>>],
     exceptions: &[Exception<'gc>],
     jump_targets: &mut HashSet<usize>,
@@ -2339,6 +2367,11 @@ fn recalculate_jump_targets<'gc>(
     for op in ops {
         match op.get() {
             Op::IfFalse { offset }
+            | Op::IfEqualsNumeric { offset, .. }
+            | Op::IfLessThanNumeric { offset, .. }
+            | Op::IfLessEqualsNumeric { offset, .. }
+            | Op::IfGreaterThanNumeric { offset, .. }
+            | Op::IfGreaterEqualsNumeric { offset, .. }
             | Op::IfTrue { offset }
             | Op::Jump { offset }
             | Op::PopJump { offset } => {

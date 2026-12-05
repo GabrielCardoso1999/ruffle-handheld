@@ -1,0 +1,99 @@
+PushNull
+SetLocal { index: 10 }
+PushShort { value: 0 }
+SetLocal { index: 12 }
+PushShort { value: 0 }
+SetLocal { index: 13 }
+PushNull
+SetLocal { index: 14 }
+GetOuterScope { index: 2 }
+GetLocal { index: 5 }
+GetLocal { index: 6 }
+GetLocal { index: 3 }
+CallMethod { index: 4, num_args: 3, push_return_value: true }
+SetLocal { index: 8 }
+GetOuterScope { index: 2 }
+GetLocal { index: 5 }
+GetLocal { index: 6 }
+GetLocal { index: 4 }
+CallMethod { index: 4, num_args: 3, push_return_value: true }
+SetLocal { index: 9 }
+GetLocal { index: 8 }
+SetLocal { index: 11 }
+Jump { offset: 38 }
+GetLocal { index: 5 }
+GetLocal { index: 11 }
+GetPropertyFast { multiname: _ }
+Coerce { class: _ }
+StoreLocal { index: 10 }
+CallMethod { index: 3, num_args: 0, push_return_value: true }
+IfFalse { offset: 34 }
+GetLocal { index: 0 }
+GetLocal { index: 10 }
+GetSlot { index: 1 }
+CallMethod { index: 15, num_args: 1, push_return_value: false }
+GetLocal { index: 11 }
+Increment
+CoerceU
+SetLocal { index: 11 }
+GetLocal { index: 11 }
+GetLocal { index: 9 }
+IfLessThanNumeric { offset: 23, jump_if_true: true }
+GetLocal { index: 8 }
+PushShort { value: 0 }
+IfGreaterThanNumeric { offset: 90, jump_if_true: false }
+GetLocal { index: 8 }
+Decrement
+CoerceI
+SetLocal { index: 12 }
+GetLocal { index: 5 }
+GetLocal { index: 12 }
+GetPropertyFast { multiname: _ }
+Coerce { class: _ }
+StoreLocal { index: 10 }
+GetSlot { index: 2 }
+CoerceI
+SetLocal { index: 13 }
+Jump { offset: 88 }
+GetLocal { index: 5 }
+GetLocal { index: 12 }
+GetPropertyFast { multiname: _ }
+Coerce { class: _ }
+StoreLocal { index: 10 }
+CallMethod { index: 3, num_args: 0, push_return_value: true }
+IfFalse { offset: 85 }
+GetLocal { index: 0 }
+GetSlot { index: 1 }
+GetLocal { index: 10 }
+GetSlot { index: 1 }
+GetPropertyFast { multiname: _ }
+Coerce { class: _ }
+SetLocal { index: 14 }
+GetLocal { index: 8 }
+GetLocal { index: 14 }
+GetSlot { index: 1 }
+GetLocal { index: 7 }
+GetPropertyFast { multiname: _ }
+LessEquals
+IfFalse { offset: 85 }
+GetLocal { index: 0 }
+GetLocal { index: 10 }
+GetSlot { index: 1 }
+CallMethod { index: 15, num_args: 1, push_return_value: false }
+GetLocal { index: 13 }
+DecrementI
+SetLocal { index: 13 }
+GetLocal { index: 12 }
+DecrementI
+SetLocal { index: 12 }
+GetLocal { index: 13 }
+IfTrue { offset: 57 }
+GetLocal { index: 1 }
+PushShort { value: 0 }
+GetLocal { index: 8 }
+SetPropertyFast { multiname: _ }
+GetLocal { index: 2 }
+PushShort { value: 0 }
+GetLocal { index: 9 }
+SetPropertyFast { multiname: _ }
+ReturnVoid { return_type: _ }

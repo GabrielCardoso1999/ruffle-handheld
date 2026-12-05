@@ -15,6 +15,7 @@ libc = "0.2"
 
 ruffle_core = { path = "../core", features = [
     "audio",
+    "avm2_native_methods",
     "avm1_static_movie_cache",
     "symphonia",
     "mp3",
@@ -48,3 +49,6 @@ version = "1.0"
 
 [features]
 jpegxr = ["ruffle_core/jpegxr"]
+
+[dev-dependencies]
+tempfile = { workspace = true }

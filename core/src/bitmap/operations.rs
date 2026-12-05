@@ -1321,7 +1321,14 @@ fn copy_on_cpu<'gc>(
 
         write.set_cpu_dirty(context, dest_region);
     } else {
-        let dest = dest.sync(renderer);
+        // A complete replacement does not need the previous GPU pixels.
+        // Partial writes and blending must preserve them.
+        let dest =
+            if !blend && dest_region == PixelRegion::for_whole_size(dest.width(), dest.height()) {
+                dest.overwrite_cpu_pixels_from_gpu(context).0
+            } else {
+                dest.sync(renderer)
+            };
         let mut dest_write = dest.borrow_mut(context);
         let source_read = source.read_area(source_region, renderer);
 
@@ -1341,37 +1348,37 @@ fn copy_on_cpu<'gc>(
                     .raw_pixels_mut()
                     .copy_from_slice(source_read.raw_pixels());
             } else {
-                for y in 0..dest_region.height() {
-                    for x in 0..dest_region.width() {
-                        let color = source_read
-                            .get_pixel32_raw(source_region.x_min + x, source_region.y_min + y);
-                        dest_write.set_pixel32_raw(
-                            dest_region.x_min + x,
-                            dest_region.y_min + y,
-                            color,
-                        );
-                    }
+                let source_stride = source_read.width() as usize;
+                let dest_stride = dest_write.width() as usize;
+                let width = dest_region.width() as usize;
+                let source_pixels = source_read.raw_pixels();
+                let dest_pixels = dest_write.raw_pixels_mut();
+                for y in 0..dest_region.height() as usize {
+                    let src = (source_region.y_min as usize + y) * source_stride
+                        + source_region.x_min as usize;
+                    let dst =
+                        (dest_region.y_min as usize + y) * dest_stride + dest_region.x_min as usize;
+                    dest_pixels[dst..dst + width].copy_from_slice(&source_pixels[src..src + width]);
                 }
             }
         } else {
-            // Copying (not blending) a transparent texture to an opaque texture,
-            // or blending anything to anything
-
             let opaque = !dest_write.transparency();
+            let source_stride = source_read.width() as usize;
+            let dest_stride = dest_write.width() as usize;
+            let width = dest_region.width() as usize;
+            let source_pixels = source_read.raw_pixels();
+            let dest_pixels = dest_write.raw_pixels_mut();
 
-            for y in 0..dest_region.height() {
-                for x in 0..dest_region.width() {
-                    let mut color = source_read
-                        .get_pixel32_raw(source_region.x_min + x, source_region.y_min + y);
-                    if blend {
-                        color = dest_write
-                            .get_pixel32_raw(dest_region.x_min + x, dest_region.y_min + y)
-                            .blend_over(&color);
-                    }
-                    if opaque {
-                        color = color.with_alpha(255);
-                    }
-                    dest_write.set_pixel32_raw(dest_region.x_min + x, dest_region.y_min + y, color);
+            for y in 0..dest_region.height() as usize {
+                let src = (source_region.y_min as usize + y) * source_stride
+                    + source_region.x_min as usize;
+                let dst = (dest_region.y_min as usize + y) * dest_stride
+                    + dest_region.x_min as usize;
+                let source_row = &source_pixels[src..src + width];
+                let dest_row = &mut dest_pixels[dst..dst + width];
+                for (dest, source) in dest_row.iter_mut().zip(source_row) {
+                    let color = if blend { dest.blend_over(source) } else { *source };
+                    *dest = if opaque { color.with_alpha(255) } else { color };
                 }
             }
         }
@@ -1981,4 +1988,130 @@ pub fn pixel_dissolve<'gc>(
     write.set_cpu_dirty(mc, dest_region);
 
     raw_perm_index as i32
+}
+
+#[cfg(test)]
+mod copy_pixels_tests {
+    use super::*;
+    use ruffle_render::backend::{ViewportDimensions, null::NullRenderer};
+    use ruffle_render::bitmap::SyncHandle;
+
+    fn renderer() -> NullRenderer {
+        NullRenderer::new(ViewportDimensions {
+            width: 8,
+            height: 8,
+            scale_factor: 1.0,
+        })
+    }
+
+    #[test]
+    fn clipped_copy_preserves_pixels_outside_each_row() {
+        gc_arena::arena::rootless_mutate(|mc| {
+            let mut renderer = renderer();
+            let source = BitmapData::new_with_pixels(
+                mc,
+                4,
+                3,
+                true,
+                (0..12).map(|v| Color::rgba(v, 0, 0, 255)).collect(),
+            );
+            let dest = BitmapData::new(mc, 5, 4, true, 0xff000000);
+            // Nonzero origins and different strides must leave row padding intact.
+            let src = PixelRegion::for_region(1, 1, 2, 2);
+            let dst = PixelRegion::for_region(2, 0, 2, 2);
+            copy_on_cpu(mc, &mut renderer, source, dest, src, dst, false);
+            let pixels = dest.read_area(PixelRegion::for_whole_size(5, 4), &mut renderer);
+            let red: Vec<_> = pixels.raw_pixels().iter().map(Color::red).collect();
+            assert_eq!(
+                red,
+                [0, 0, 5, 6, 0, 0, 0, 9, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+            );
+        });
+    }
+
+    #[test]
+    fn clipped_blend_preserves_row_boundaries_and_alpha() {
+        gc_arena::arena::rootless_mutate(|mc| {
+            let mut renderer = renderer();
+            let source = BitmapData::new_with_pixels(
+                mc,
+                258,
+                3,
+                true,
+                (0..774)
+                    .map(|i| {
+                        let a = (i % 256) as u8;
+                        Color::rgba(a, a / 2, a / 3, a)
+                    })
+                    .collect(),
+            );
+            let src = PixelRegion::for_region(1, 1, 256, 2);
+            let dst = PixelRegion::for_region(2, 0, 256, 2);
+            let all = PixelRegion::for_whole_size(259, 3);
+            let source_pixels = source.read_area(src, &mut renderer);
+            for transparent in [false, true] {
+                let dest = BitmapData::new(mc, 259, 3, transparent, 0x80402010);
+                let initial = dest.read_area(all, &mut renderer).raw_pixels()[0];
+                copy_on_cpu(mc, &mut renderer, source, dest, src, dst, true);
+                let pixels = dest.read_area(all, &mut renderer);
+                for (i, pixel) in pixels.raw_pixels().iter().enumerate() {
+                    let (x, y) = (i % 259, i / 259);
+                    let expected = if (2..258).contains(&x) && y < 2 {
+                        let value = initial
+                            .blend_over(&source_pixels.raw_pixels()[(y + 1) * 258 + x - 1]);
+                        if transparent {
+                            value
+                        } else {
+                            value.with_alpha(255)
+                        }
+                    } else {
+                        initial
+                    };
+                    assert_eq!(*pixel, expected, "pixel {x},{y}");
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn full_replacement_discards_unneeded_gpu_pixels_and_preserves_alpha_rules() {
+        #[derive(Debug)]
+        struct Unreadable;
+        impl SyncHandle for Unreadable {}
+        gc_arena::arena::rootless_mutate(|mc| {
+            for transparent in [false, true] {
+                let mut renderer = renderer();
+                let source = BitmapData::new(mc, 4, 3, true, 0x80402010);
+                let dest = BitmapData::new(mc, 2, 2, transparent, 0xffffffff);
+                let all = PixelRegion::for_whole_size(2, 2);
+                dest.sync(&mut renderer).borrow_mut(mc).set_gpu_dirty(
+                    mc,
+                    Box::new(Unreadable),
+                    all,
+                );
+                // NullRenderer cannot resolve this handle: any readback would fail.
+                copy_on_cpu(
+                    mc,
+                    &mut renderer,
+                    source,
+                    dest,
+                    PixelRegion::for_region(1, 1, 2, 2),
+                    all,
+                    false,
+                );
+                let pixels = dest.read_area(all, &mut renderer);
+                let expected = Color::from(0x80402010).to_premultiplied_alpha(true);
+                for pixel in pixels.raw_pixels() {
+                    assert_eq!(
+                        *pixel,
+                        if transparent {
+                            expected
+                        } else {
+                            expected.with_alpha(255)
+                        }
+                    );
+                }
+            }
+        });
+    }
 }
